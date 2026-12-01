@@ -14,19 +14,6 @@ export interface CodeExecutionResult {
   runnerUnavailable?: boolean;
 }
 
-const JUDGE0_LANG_MAP: Record<string, number> = {
-  cpp: 54,        // C++ (GCC 9.2.0)
-  'c++': 54,
-  python: 71,     // Python (3.8.1)
-  py: 71,
-  java: 62,       // Java (OpenJDK 13.0.1)
-  javascript: 63, // JavaScript (Node.js 12.14.0)
-  js: 63,
-  go: 60,         // Go (1.13.5)
-  rust: 73,       // Rust (1.40.0)
-  sql: 82         // SQLite 3.27.2
-};
-
 export const CPP_STANDARD_HEADERS_PRELUDE = `// Comprehensive Standard C++ Headers Suite
 #include <iostream>
 #include <vector>
@@ -1944,159 +1931,11 @@ export async function executeCode(
   preloadedDriver?: string
 ): Promise<CodeExecutionResult> {
   if (requestSignInForPreview()) return { stdout: '', stderr: 'Sign in to run or submit code.', exit_code: 1, execution_time_ms: null, memory_used_kb: null, status: 'ERROR' };
-  const startTime = performance.now();
   const normLang = (language || 'python').toLowerCase() as SupportedLanguage;
   const executableCode = wrapLeetCodeExecutableCode(code, normLang, testInput, problemTitle, preloadedDriver);
+  let unavailableDetail = 'The compiler services could not complete execution. Please retry shortly.';
 
-  // 1. Try Direct Judge0 CE Execution First for authentic compiler stdout/stderr
-  try {
-    const langId = JUDGE0_LANG_MAP[normLang] || 71;
-    const encodedCode = btoa(unescape(encodeURIComponent(executableCode)));
-    const j0Payload: any = {
-      source_code: encodedCode,
-      language_id: langId
-    };
-    if (testInput && testInput.trim()) {
-      try {
-        j0Payload.stdin = btoa(unescape(encodeURIComponent(testInput.trim())));
-      } catch (_) {}
-    }
-    if (langId === 54 || normLang === 'cpp' || (normLang as any) === 'c++') {
-      j0Payload.compiler_options = "-std=c++17 -O2";
-    }
-
-    let data: any = null;
-    const maxRetries = 2;
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      try {
-        const response = await fetch('https://ce.judge0.com/submissions?wait=true&base64_encoded=true', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(j0Payload),
-          signal: AbortSignal.timeout(8000)
-        });
-
-        if (response.status === 429 || response.status === 503 || response.status === 504) {
-          if (attempt < maxRetries) {
-            await new Promise(r => setTimeout(r, 1000 * Math.pow(2, attempt) + Math.random() * 400));
-            continue;
-          }
-        }
-
-        if (response.ok) {
-          data = await response.json();
-          // If execution is queued or processing asynchronously, poll token up to 5 times
-          if (data?.token && (data?.status?.id === 1 || data?.status?.id === 2)) {
-            for (let p = 1; p <= 5; p++) {
-              await new Promise(r => setTimeout(r, 1200 * p));
-              try {
-                const pollRes = await fetch(`https://ce.judge0.com/submissions/${data.token}?base64_encoded=true&fields=stdout,stderr,compile_output,time,memory,status,exit_code`);
-                if (pollRes.ok) {
-                  const pollData = await pollRes.json();
-                  if (pollData?.status?.id && pollData.status.id > 2) {
-                    data = pollData;
-                    break;
-                  }
-                }
-              } catch {}
-            }
-          }
-          break;
-        }
-      } catch (err) {
-        if (attempt < maxRetries) {
-          await new Promise(r => setTimeout(r, 1000 * Math.pow(2, attempt) + Math.random() * 400));
-          continue;
-        }
-      }
-    }
-
-    if (data) {
-      const endTime = performance.now();
-
-      const decodeB64 = (str?: string) => {
-        if (!str) return '';
-        try {
-          return decodeURIComponent(escape(atob(str)));
-        } catch {
-          return str;
-        }
-      };
-
-      const stdout = decodeB64(data.stdout);
-      const stderr = decodeB64(data.stderr);
-      const compileOut = decodeB64(data.compile_output);
-      
-      let rawDiag = (stderr + (compileOut ? '\n' + compileOut : '')).trim();
-      const isSegfault = Boolean(
-        (data.status && (data.status.id === 11 || data.status.id === 12 || data.status.id === 13)) ||
-        (stderr && (stderr.includes('Segmentation fault') || stderr.includes('SIGSEGV') || stderr.includes('SIGFPE') || stderr.includes('SIGABRT')))
-      );
-      const isFatalErr = Boolean(
-        (data.status?.id !== 3) ||
-        (data.exit_code && data.exit_code !== 0) ||
-        (stderr && (stderr.includes('Runtime Error:') || stderr.includes('Exception') || stderr.includes('Traceback'))) ||
-        (compileOut && compileOut.includes('error:')) ||
-        isSegfault
-      );
-
-      // Self-healing fallback: If preloaded driver caused Segfault, compilation error, or runtime crash on Judge0,
-      // automatically retry with the safe universal harness and evict the broken driver from cache & R2.
-      const driverFailedJudge0 = preloadedDriver && (
-        (data.status && (data.status.id === 6 || data.status.id === 11 || data.status.id === 12 || data.status.id === 13)) ||
-        (compileOut && compileOut.includes('error:')) ||
-        isSegfault
-      );
-      if (driverFailedJudge0) {
-        console.warn(`[SDETube Compiler] Preloaded driver failed on Judge0 (status=${data.status?.id}, segfault=${isSegfault}). Testing universal fallback harness...`);
-        const fallbackRes = await executeCode(code, language, testInput, problemTitle, undefined);
-        if (fallbackRes.status === 'SUCCESS' || !fallbackRes.stderr.includes('error:')) {
-          console.log('[SDETube Compiler] Universal fallback harness succeeded! Evicting broken driver from cache and R2.');
-          const slug = problemTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-          const langKey = normLang;
-          try {
-            localStorage.removeItem(`edustream_driver_${slug}_${langKey}`);
-          } catch (_) {}
-          try {
-            fetch(`${TELEGRAM_BACKEND_URL}/api/problem/${encodeURIComponent(slug)}/driver/${encodeURIComponent(langKey)}`, {
-              method: 'DELETE'
-            }).catch(() => {});
-          } catch (_) {}
-          return fallbackRes;
-        }
-      }
-
-      // Clean non-fatal C++ compiler warnings (structured bindings, deprecation warnings) from diagnostics
-      let cleanDiag = rawDiag;
-      if (!isFatalErr && !rawDiag.toLowerCase().includes('error:') && !rawDiag.toLowerCase().includes('runtime error')) {
-        const lines = rawDiag.split('\n').filter(l => {
-          const lower = l.toLowerCase();
-          return !lower.includes('warning:') && !lower.includes('warning: structured bindings');
-        });
-        cleanDiag = lines.join('\n').trim();
-      }
-
-      const finalStdout = stdout.trim();
-
-      // Authentic CPU execution time from Judge0 sandbox (data.time is in seconds, e.g. "0.002")
-      const cpuExecutionTimeMs = runnerMetric(data.time, 1000);
-      const memoryUsedKb = runnerMetric(data.memory);
-
-      return {
-        stdout: finalStdout,
-        stderr: cleanDiag,
-        exit_code: isFatalErr ? 1 : 0,
-        execution_time_ms: cpuExecutionTimeMs,
-        memory_used_kb: memoryUsedKb,
-        status: isFatalErr ? 'ERROR' : 'SUCCESS',
-        runnerUnavailable: !data.status?.id || data.status.id >= 13
-      };
-    }
-  } catch (err) {
-    console.warn('[SDETube Compiler] Judge0 notice, falling back to Backend:', err);
-  }
-
-  // 2. Try Backend API (/api/compile)
+  // The authenticated backend keeps compiler credentials private and manages provider failover.
   try {
     const compileEndpoint = `${TELEGRAM_BACKEND_URL}/api/compile`;
     const response = await fetch(compileEndpoint, {
@@ -2109,12 +1948,18 @@ export async function executeCode(
         code: executableCode,
         input: testInput
       }),
-      signal: AbortSignal.timeout(8000)
+      signal: AbortSignal.timeout(80_000)
     });
+
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      unavailableDetail = response.status === 401 ? 'Your sign-in session expired. Sign in again to run code.'
+        : detail.stderr || detail.detail || unavailableDetail;
+    }
 
     if (response.ok) {
       const resData = await response.json();
-      const endTime = performance.now();
+      if (typeof resData.exitCode !== 'number' || resData.runnerUnavailable) throw new Error('Compiler did not complete execution');
       const rawStderr = (resData.stderr || resData.error || '').trim();
       const isFatalErr = Boolean((typeof resData.exitCode === 'number' && resData.exitCode !== 0) || rawStderr && (rawStderr.includes('error:') || rawStderr.includes('Runtime Error') || rawStderr.includes('Exception') || rawStderr.includes('Traceback')));
 
@@ -2122,7 +1967,7 @@ export async function executeCode(
       if (preloadedDriver && isFatalErr && rawStderr.includes('error:')) {
         console.warn('[SDETube Compiler] Preloaded driver failed backend compilation. Testing universal fallback harness...');
         const fallbackRes = await executeCode(code, language, testInput, problemTitle, undefined);
-        if (fallbackRes.status === 'SUCCESS' || !fallbackRes.stderr.includes('error:')) {
+        if (fallbackRes.status === 'SUCCESS') {
           console.log('[SDETube Compiler] Universal fallback harness succeeded! Evicting broken driver from cache and R2.');
           const slug = problemTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
           const langKey = normLang;
@@ -2156,7 +2001,7 @@ export async function executeCode(
 
   return {
     stdout: '',
-    stderr: 'Compiler execution failed or timed out. Please try again.',
+    stderr: unavailableDetail,
     exit_code: 1,
     execution_time_ms: null,
     memory_used_kb: null,

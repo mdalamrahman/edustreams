@@ -195,12 +195,11 @@ test('Same Tree preserves source, Monaco caret and sample-only submit status', a
     codeSnippets: [{ lang: 'C++', langSlug: 'cpp', code: 'class Solution {\npublic:\n    bool isSameTree(TreeNode* p, TreeNode* q) { return p == q; }\n};' }],
   } } } }));
   let samplesRun = 0;
-  await page.route('https://ce.judge0.com/submissions?**', route => {
-    if (route.request().method() !== 'POST') return route.fulfill({ status: 204, headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'content-type' } });
-    const source = Buffer.from(route.request().postDataJSON().source_code, 'base64').toString();
+  await page.route('**/api/compile', route => {
+    const source = route.request().postDataJSON().code;
     samplesRun++;
     const result = source.includes('[1,2,3]') ? 'true' : 'false';
-    return route.fulfill({ headers: { 'Access-Control-Allow-Origin': '*' }, json: { stdout: Buffer.from(result).toString('base64'), time: '0', memory: null, status: { id: 3 } } });
+    return route.fulfill({ json: { stdout: result, execution_time: 0, memory: null, status: 'Accepted', exitCode: 0 } });
   });
   await page.route('**/api/problem/same-tree/grade', route => route.fulfill({ json: { verdict: 'hidden_unavailable', totalCount: 0, passedCount: 0, measurements: [] } }));
   await page.goto('http://127.0.0.1:4173/problem/same-tree');
@@ -248,6 +247,19 @@ test('Same Tree preserves source, Monaco caret and sample-only submit status', a
   await expect(dialog.getByText(/verified expected output was applied/)).toBeVisible();
   await expect.poll(() => page.evaluate(() => localStorage.getItem('edustream_verified_testcase_outputs_same-tree'))).toContain('"false"');
   expect(reportSent).toBe(true);
+  await page.route('https://ce.judge0.com/submissions?**', route => route.fulfill({ status: 530, headers: { 'Access-Control-Allow-Origin': '*' }, body: 'Origin DNS error' }));
+  let fallbackCases = 0;
+  await page.route('**/api/compile', async route => {
+    expect(route.request().headers().authorization).toMatch(/^Bearer /);
+    fallbackCases++;
+    if (fallbackCases === 1) await new Promise(resolve => setTimeout(resolve, 8500));
+    const source = route.request().postDataJSON().code;
+    await route.fulfill({ json: { stdout: source.includes('[1,2,3]') ? 'true' : 'false', stderr: '', exitCode: 0, status: 'Accepted', memory: null, execution_time: null } });
+  });
+  await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+  await page.getByRole('button', { name: /^Submit/ }).click();
+  await expect(page.getByText('Accepted (public samples only)', { exact: true }).first()).toBeVisible({ timeout: 20000 });
+  await expect.poll(() => fallbackCases).toBe(3);
 });
 
 test('GFG daily completion supports manual marking and automatically detects a matching solve', async ({ page }) => {

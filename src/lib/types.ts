@@ -75,6 +75,7 @@ export interface UserAnalytics {
 }
 
 export interface CodeExecutionResult {
+  runnerUnavailable?: boolean;
   stdout: string;
   stderr: string;
   exit_code: number;

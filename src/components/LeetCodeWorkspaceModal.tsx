@@ -3768,7 +3768,7 @@ export const LeetCodeWorkspaceModal: React.FC<LeetCodeWorkspaceModalProps> = ({
                           <div className="p-2.5 rounded-xl bg-amber-950/30 border border-amber-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
                             <div className="flex items-center gap-2 text-amber-300">
                               <AlertTriangle className="w-4 h-4 text-amber-400 flex-shrink-0" />
-                              <span className="text-[11px] font-medium">Issue with testcase data or boilerplate code harness?</span>
+                              <span className="text-[11px] font-medium">{executionResult?.runnerUnavailable ? 'Execution service unavailable. Retry when the compiler reconnects.' : 'Issue with testcase data or boilerplate code harness?'}</span>
                             </div>
                             <button
                               onClick={() => {
@@ -3785,7 +3785,7 @@ export const LeetCodeWorkspaceModal: React.FC<LeetCodeWorkspaceModalProps> = ({
                         )}
 
                         {/* Visualizer Trigger Banner (Only shown if all testcases passed / Accepted) */}
-                        {submissionResult.isSubmission && submissionAnalytics && (
+                        {submissionResult.isSubmission && submissionAnalytics && !executionResult?.runnerUnavailable && (
                           <button
                             onClick={() => setIsSubmissionVisualizerOpen(true)}
                             className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-purple-600/30 via-indigo-600/30 to-sky-600/30 hover:from-purple-600/40 hover:to-indigo-600/40 border border-purple-500/50 text-purple-200 text-xs font-bold flex items-center justify-between transition-all shadow-lg shadow-purple-600/10 group cursor-pointer"
@@ -3808,7 +3808,7 @@ export const LeetCodeWorkspaceModal: React.FC<LeetCodeWorkspaceModalProps> = ({
                               <span className="flex items-center gap-1.5">
                                 {(submissionResult.failedCaseIdx ?? 0) >= sampleCount && <Lock className="w-3 h-3 text-amber-400" />}
                                 <span>
-                                  Failed {(submissionResult.failedCaseIdx ?? 0) >= sampleCount ? 'Hidden' : 'Sample'} Test Case Input (Case {(submissionResult.failedCaseIdx ?? 0) + 1}):
+                                  {executionResult?.runnerUnavailable ? 'Unexecuted' : 'Failed'} {(submissionResult.failedCaseIdx ?? 0) >= sampleCount ? 'Hidden' : 'Sample'} Test Case Input (Case {(submissionResult.failedCaseIdx ?? 0) + 1}):
                                 </span>
                               </span>
                               <button

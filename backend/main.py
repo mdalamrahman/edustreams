@@ -5927,65 +5927,12 @@ async def stream_telegram_video(chat_id: str, msg_id: int, request: Request):
         if request.method == "HEAD":
             return Response(content=b"", status_code=206 if range_header else 200, headers=headers)
 
-        async def generate():
-            bytes_sent = 0
-            retries = 3
-            current_target_start = start
+        from media_stream import telegram_range
 
-            while bytes_sent < chunk_size and retries > 0:
-                current_offset = current_target_start + bytes_sent
-                aligned_curr = (current_offset // REQUEST_SIZE) * REQUEST_SIZE
-                curr_skip = current_offset - aligned_curr
-                cache_key = (str(real_chat_id), msg_id, aligned_curr)
-
-                # 1. Check RAM LRU cache
-                cached_chunk = await _video_chunk_cache.get(cache_key)
-                if cached_chunk is not None:
-                    slice_data = cached_chunk[curr_skip:]
-                    rem = chunk_size - bytes_sent
-                    if len(slice_data) > rem:
-                        slice_data = slice_data[:rem]
-                    if slice_data:
-                        yield slice_data
-                        bytes_sent += len(slice_data)
-                        if bytes_sent >= chunk_size:
-                            break
-                        continue
-
-                # 2. Cache miss: download single chunk from Telegram MTProto
-                try:
-                    async for chunk in client.iter_download(
-                        doc,
-                        offset=aligned_curr,
-                        request_size=REQUEST_SIZE,
-                        limit=REQUEST_SIZE,
-                        dc_id=getattr(doc, 'dc_id', None),
-                    ):
-                        raw_block = bytes(chunk)
-                        await _video_chunk_cache.put(cache_key, raw_block)
-
-                        slice_data = raw_block[curr_skip:]
-                        rem = chunk_size - bytes_sent
-                        if len(slice_data) > rem:
-                            slice_data = slice_data[:rem]
-
-                        if slice_data:
-                            yield slice_data
-                            bytes_sent += len(slice_data)
-
-                        if bytes_sent >= chunk_size:
-                            break
-                    break
-                except GeneratorExit:
-                    break
-                except Exception as e:
-                    print(f"[Stream] iter_download retry at byte {bytes_sent}/{chunk_size}: {e}")
-                    retries -= 1
-                    if retries <= 0:
-                        break
-                    await asyncio.sleep(0.1)
-
-        return StreamingResponse(generate(), status_code=206, headers=headers)
+        return StreamingResponse(
+            telegram_range(client, doc, real_chat_id, msg_id, start, chunk_size, _video_chunk_cache, REQUEST_SIZE),
+            status_code=206, headers=headers,
+        )
 
     except HTTPException:
         raise
@@ -7017,106 +6964,11 @@ async def get_video_transcript_route(chat_id: str, msg_id: int, title: Optional[
 
 @app.post("/api/compile")
 async def compile_code(req: CodeCompileRequest):
-    """Executes code via Judge0 CE API with real compiler output, error stack traces, and exit codes."""
-    lang = (req.language or "python").lower().strip()
-    code = req.code or ""
+    """Execute through remote sandboxes, including the backup on service failures."""
+    from code_runner import execute_remote
 
-    JUDGE0_LANG_MAP = {
-        "cpp": 54,        # C++ (GCC 9.2.0)
-        "c++": 54,
-        "python": 71,     # Python (3.8.1)
-        "java": 62,       # Java (OpenJDK 13.0.1)
-        "javascript": 63, # JavaScript (Node.js 12.14.0)
-        "js": 63,
-        "go": 60,         # Go (1.13.5)
-        "rust": 73,       # Rust (1.40.0)
-        "sql": 82         # SQL (SQLite 3.31.1)
-    }
-
-    lang_id = JUDGE0_LANG_MAP.get(lang, 71)
-
-    try:
-        encoded_code = base64.b64encode(code.encode("utf-8")).decode("utf-8")
-        encoded_stdin = base64.b64encode((req.input or "").encode("utf-8")).decode("utf-8")
-        payload = {
-            "source_code": encoded_code,
-            "language_id": lang_id,
-            "stdin": encoded_stdin
-        }
-        if lang_id in (54, 76, 105):
-            payload["compiler_options"] = "-std=c++17 -O2"
-
-        resp = requests.post(
-            "https://ce.judge0.com/submissions?wait=true&base64_encoded=true",
-            json=payload,
-            timeout=10
-        )
-        if resp.status_code in [200, 201]:
-            data = resp.json()
-
-            def decode_b64(val):
-                if not val:
-                    return ""
-                try:
-                    return base64.b64decode(val).decode("utf-8")
-                except Exception:
-                    return str(val)
-
-            stdout = decode_b64(data.get("stdout"))
-            stderr = decode_b64(data.get("stderr"))
-            compile_output = decode_b64(data.get("compile_output"))
-            status_desc = data.get("status", {}).get("description", "Executed")
-            status_id = data.get("status", {}).get("id", 0)
-
-            final_stdout = stdout.strip() if stdout else ""
-            final_stderr = (stderr + "\n" + compile_output).strip() if (stderr or compile_output) else ""
-
-            # Filter non-fatal compiler warnings
-            is_error = status_id > 3 or "error:" in final_stderr.lower() or "runtime error" in final_stderr.lower() or "exception" in final_stderr.lower()
-            if not is_error and final_stderr:
-                lines = [l for l in final_stderr.splitlines() if not l.strip().startswith("warning:") and "warning: structured bindings" not in l]
-                final_stderr = "\n".join(lines).strip()
-
-            return {
-                "stdout": final_stdout,
-                "stderr": final_stderr,
-                "exitCode": 0 if not is_error else 1,
-                "memory": float(data["memory"]) if data.get("memory") is not None else None,
-                "execution_time": float(data["time"]) if data.get("time") is not None else None,
-                "status": status_desc
-            }
-    except Exception as e:
-        print(f"[Compiler] Judge0 API notice: {e}")
-
-    # Fallback to Wandbox if Judge0 is unreachable
-    try:
-        wb_compiler_map = {
-            "cpp": "gcc-head",
-            "c++": "gcc-head",
-            "python": "cpython-head",
-            "java": "openjdk-head",
-            "javascript": "nodejs-head"
-        }
-        wb_compiler = wb_compiler_map.get(lang)
-        if not wb_compiler:
-            raise HTTPException(503, "Compiler service unavailable")
-        wb_resp = requests.post(
-            "https://wandbox.org/api/compile.json",
-            json={"compiler": wb_compiler, "code": code, "stdin": req.input or ""},
-            timeout=8
-        )
-        if wb_resp.status_code == 200:
-            wb_data = wb_resp.json()
-            return {
-                "stdout": wb_data.get("program_output", "").strip() or wb_data.get("compiler_output", "").strip(),
-                "stderr": wb_data.get("program_error", "").strip() or wb_data.get("compiler_error", "").strip(),
-                "exitCode": int(wb_data.get("status", 0)),
-                "status": "Accepted" if wb_data.get("status") == "0" else "Compilation Error"
-            }
-    except Exception as e:
-        print(f"[Compiler] Wandbox API notice: {e}")
-
-    raise HTTPException(503, "Compiler service unavailable")
+    result = await asyncio.to_thread(execute_remote, req.code, req.language.lower().strip(), req.input or "")
+    return JSONResponse(result, status_code=503 if result["runnerUnavailable"] else 200)
 
 
 @app.post("/api/ai/code-review")

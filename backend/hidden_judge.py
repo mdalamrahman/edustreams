@@ -1,13 +1,10 @@
 """Server-only hidden suites and Judge0 grading."""
-import base64
 import json
 import math
-import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 
-import requests
 
 LANGUAGES = {'cpp': 54, 'python': 71, 'java': 62, 'javascript': 63, 'go': 60, 'rust': 73}
 MARKER = '=== USER SOLUTION ==='
@@ -26,35 +23,24 @@ def metric(value, scale=1):
 
 
 def run_submission(harness, code, language, input_text):
-    try:
-        source, count = re.subn(
-            r'(?m)^[ \t]*(?://|#)[ \t]*=== USER SOLUTION ===[ \t]*$',
-            lambda _: code, harness,
-        )
-        if count != 1:
-            return {'verdict': 'runner_unavailable'}
-        payload = {
-            'language_id': LANGUAGES[language],
-            'source_code': base64.b64encode(source.encode()).decode(),
-            'stdin': base64.b64encode(input_text.encode()).decode(),
-        }
-        if language == 'cpp':
-            payload['compiler_options'] = '-std=c++17 -O2'
-        base = os.getenv('JUDGE0_URL', 'https://ce.judge0.com').rstrip('/')
-        response = requests.post(base + '/submissions', params={'wait': 'true', 'base64_encoded': 'true'}, json=payload, timeout=12)
-        response.raise_for_status()
-        data = response.json()
-        status = data.get('status', {}).get('id')
-        if status not in range(3, 13):
-            return {'verdict': 'runner_unavailable'}
-        return {
-            'verdict': 'completed' if status == 3 else 'compile_error' if status == 6 else 'time_limit' if status == 5 else 'runtime_error',
-            'output': base64.b64decode(data.get('stdout') or '').decode('utf-8', errors='replace').strip(),
-            'runtimeMs': metric(data.get('time'), 1000),
-            'memoryKb': metric(data.get('memory')),
-        }
-    except (requests.RequestException, ValueError, KeyError, TypeError):
+    from code_runner import execute_remote
+
+    source, count = re.subn(
+        r'(?m)^[ \t]*(?://|#)[ \t]*=== USER SOLUTION ===[ \t]*$',
+        lambda _: code, harness,
+    )
+    if count != 1:
         return {'verdict': 'runner_unavailable'}
+    result = execute_remote(source, language, input_text)
+    if result['runnerUnavailable']:
+        return {'verdict': 'runner_unavailable'}
+    status = result['status'].lower()
+    verdict = 'completed' if result['exitCode'] == 0 else (
+        'compile_error' if 'compilation' in status else 'time_limit' if 'time limit' in status else 'runtime_error')
+    return {
+        'verdict': verdict, 'output': result['stdout'],
+        'runtimeMs': metric(result['execution_time'], 1000), 'memoryKb': metric(result['memory']),
+    }
 
 
 def _equal(a, b):
