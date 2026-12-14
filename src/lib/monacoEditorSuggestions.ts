@@ -6,6 +6,8 @@
  * for all supported languages (C++, Java, Python, JavaScript, TypeScript, Go, Rust).
  */
 
+import { goParameterNames } from './goHarness';
+
 type Monaco = typeof import('monaco-editor');
 
 let isRegistered = false;
@@ -73,16 +75,7 @@ export function extractParametersFromCode(code: string, language: string): strin
         });
       }
     } else if (normLang === 'go') {
-      // func search(nums []int, target int) int
-      const fnMatch = code.match(/func\s+[a-zA-Z0-9_]+\s*\(([^)]*)\)/);
-      if (fnMatch && fnMatch[1]) {
-        fnMatch[1].split(',').forEach(p => {
-          const tokens = p.trim().split(/\s+/);
-          if (tokens.length >= 1 && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tokens[0])) {
-            params.add(tokens[0]);
-          }
-        });
-      }
+      return goParameterNames(code);
     } else if (normLang === 'rust') {
       // pub fn search(nums: Vec<i32>, target: i32) -> i32
       const fnMatch = code.match(/fn\s+[a-zA-Z0-9_]+\s*\(([^)]*)\)/);
@@ -260,16 +253,29 @@ function getJsTsSuggestions(monaco: any, range: any): any[] {
 /**
  * Common Go DSA Autocomplete Items
  */
-function getGoSuggestions(monaco: any, range: any): any[] {
+function getGoSuggestions(monaco: any, range: any, owner?: string): any[] {
   const K = monaco.languages.CompletionItemKind;
-  return [
+  const items = [
     { label: 'make_slice', kind: K.Function, insertText: 'make([]${1:int}, ${2:n})', insertTextRules: 4, detail: 'make([]T, len)', range },
     { label: 'make_map', kind: K.Function, insertText: 'make(map[${1:int}]${2:int})', insertTextRules: 4, detail: 'make(map[K]V)', range },
-    { label: 'sort_Slice', kind: K.Function, insertText: 'sort.Slice(${1:nums}, func(i, j int) bool {\n\treturn ${1:nums}[i] < ${1:nums}[j]\n})', insertTextRules: 4, detail: 'sort.Slice comparator', range },
-    { label: 'sort_Ints', kind: K.Function, insertText: 'sort.Ints(${1:nums})', insertTextRules: 4, detail: 'sort.Ints(slice)', range },
+    { label: 'sort.Slice', kind: K.Function, insertText: 'sort.Slice(${1:nums}, func(i, j int) bool {\n\treturn ${1:nums}[i] < ${1:nums}[j]\n})', insertTextRules: 4, detail: 'sort.Slice comparator', range },
+    { label: 'sort.Ints', kind: K.Function, insertText: 'sort.Ints(${1:nums})', insertTextRules: 4, detail: 'sort.Ints(slice)', range },
+    { label: 'sort.SearchInts', kind: K.Function, insertText: 'sort.SearchInts(${1:nums}, ${2:target})', insertTextRules: 4, detail: 'Find the first possible index in a sorted slice', range },
+    { label: 'heap.Push', kind: K.Function, insertText: 'heap.Push(${1:h}, ${2:value})', insertTextRules: 4, detail: 'container/heap · requires heap.Interface', range },
+    { label: 'heap.Pop', kind: K.Function, insertText: 'heap.Pop(${1:h})', insertTextRules: 4, detail: 'container/heap · remove the top item', range },
+    { label: 'list.New', kind: K.Function, insertText: 'list.New()', detail: 'container/list · new doubly linked list', range },
+    { label: 'strings.Builder', kind: K.Struct, insertText: 'strings.Builder', detail: 'Build a string efficiently', range },
+    { label: 'strconv.Atoi', kind: K.Function, insertText: 'strconv.Atoi(${1:s})', insertTextRules: 4, detail: 'Convert a decimal string to an int and an error', range },
     { label: 'fori', kind: K.Snippet, insertText: 'for ${1:i} := 0; ${1:i} < ${2:n}; ${1:i}++ {\n\t$0\n}', insertTextRules: 4, detail: 'for i := 0 loop', range },
     { label: 'forrange', kind: K.Snippet, insertText: 'for ${1:i}, ${2:val} := range ${3:nums} {\n\t$0\n}', insertTextRules: 4, detail: 'for index, val := range', range }
   ];
+  if (!owner) return items;
+  const prefix = owner + '.';
+  return items.filter(item => item.label.startsWith(prefix)).map(item => ({
+    ...item,
+    label: item.label.slice(prefix.length),
+    insertText: item.insertText.slice(prefix.length),
+  }));
 }
 
 /**
@@ -293,6 +299,22 @@ function getRustSuggestions(monaco: any, range: any): any[] {
 function getAlgorithmSnippets(monaco: any, range: any, language: string): any[] {
   const K = monaco.languages.CompletionItemKind;
   const lang = (language || '').toLowerCase();
+  if (lang === 'go') {
+    return [{
+      label: 'algo-binary-search',
+      kind: K.Snippet,
+      insertText: [
+        'i := sort.SearchInts(${1:nums}, ${2:target})',
+        'if i < len(${1:nums}) && ${1:nums}[i] == ${2:target} {',
+        '\treturn i',
+        '}',
+        'return -1',
+      ].join('\n'),
+      insertTextRules: 4,
+      detail: 'Binary search in a sorted Go slice',
+      range,
+    }];
+  }
 
   const snippets = [];
 
@@ -430,7 +452,8 @@ export function registerLeetCodeCompletionProviders(monaco: Monaco): void {
         const word = model.getWordUntilPosition(position);
         const lineContent = model.getLineContent(position.lineNumber);
         const lineBefore = lineContent.substring(0, position.column - 1).trim();
-        const isMemberAccess = lineBefore.endsWith('.') || lineBefore.endsWith('->') || lineBefore.endsWith('::');
+        const goOwner = langId === 'go' ? lineContent.slice(0, word.startColumn - 1).match(/\b(\w+)\.$/)?.[1] : undefined;
+        const isMemberAccess = Boolean(goOwner) || lineBefore.endsWith('.') || lineBefore.endsWith('->') || lineBefore.endsWith('::');
 
         // CRITICAL FIX: If there is no active typed word and no member access, do NOT trigger suggestions.
         // This prevents suggestions popping up in blank whitespace, after spacebars (e.g. after "void "),
@@ -452,7 +475,7 @@ export function registerLeetCodeCompletionProviders(monaco: Monaco): void {
         const suggestions: any[] = [];
 
         // 1. High Priority Starter Parameter Auto-Completions
-        detectedParams.forEach(param => {
+        (goOwner ? [] : detectedParams).forEach(param => {
           suggestions.push({
             label: param,
             kind: monaco.languages.CompletionItemKind.Variable,
@@ -465,18 +488,16 @@ export function registerLeetCodeCompletionProviders(monaco: Monaco): void {
 
         // 2. TreeNode & ListNode Properties (only on member access)
         if (isMemberAccess) {
+          const field = (name: string) => langId === 'go' ? name[0].toUpperCase() + name.slice(1) : name;
+          const nodeField = (node: string, name: string) => ({
+            label: field(name), kind: monaco.languages.CompletionItemKind.Field, insertText: field(name),
+            detail: `${node}.${field(name)}`, sortText: '0001_' + name, range,
+          });
           if (code.includes('TreeNode')) {
-            suggestions.push(
-              { label: 'val', kind: monaco.languages.CompletionItemKind.Field, insertText: 'val', detail: 'TreeNode.val', sortText: '0001_val', range },
-              { label: 'left', kind: monaco.languages.CompletionItemKind.Field, insertText: 'left', detail: 'TreeNode.left', sortText: '0001_left', range },
-              { label: 'right', kind: monaco.languages.CompletionItemKind.Field, insertText: 'right', detail: 'TreeNode.right', sortText: '0001_right', range }
-            );
+            suggestions.push(...['val', 'left', 'right'].map(name => nodeField('TreeNode', name)));
           }
           if (code.includes('ListNode')) {
-            suggestions.push(
-              { label: 'val', kind: monaco.languages.CompletionItemKind.Field, insertText: 'val', detail: 'ListNode.val', sortText: '0001_val', range },
-              { label: 'next', kind: monaco.languages.CompletionItemKind.Field, insertText: 'next', detail: 'ListNode.next', sortText: '0001_next', range }
-            );
+            suggestions.push(...['val', 'next'].map(name => nodeField('ListNode', name)));
           }
         }
 
@@ -490,13 +511,13 @@ export function registerLeetCodeCompletionProviders(monaco: Monaco): void {
         } else if (langId === 'javascript' || langId === 'typescript') {
           suggestions.push(...getJsTsSuggestions(monaco, range));
         } else if (langId === 'go') {
-          suggestions.push(...getGoSuggestions(monaco, range));
+          suggestions.push(...getGoSuggestions(monaco, range, goOwner));
         } else if (langId === 'rust') {
           suggestions.push(...getRustSuggestions(monaco, range));
         }
 
         // 4. Algorithm Snippets (only show when typing at least 2 characters)
-        if (word.word && word.word.length >= 2) {
+        if (!goOwner && word.word && word.word.length >= 2) {
           suggestions.push(...getAlgorithmSnippets(monaco, range, langId));
         }
 

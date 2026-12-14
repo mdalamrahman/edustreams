@@ -2,6 +2,8 @@ import { apiFetch as fetch } from './apiFetch';
 import { requestSignInForPreview } from './recruiterPreview';
 import { TELEGRAM_BACKEND_URL } from './telegram';
 
+import { goParameterNames, wrapGoSolution } from './goHarness';
+
 export type SupportedLanguage = 'cpp' | 'python' | 'java' | 'javascript' | 'sql' | 'go' | 'rust';
 
 export interface CodeExecutionResult {
@@ -506,6 +508,7 @@ function findBestCppMethod(
  * Extracts parameter names from user solution code for any supported language.
  */
 export function extractParamNamesFromCode(code: string, language: SupportedLanguage): string[] {
+  if (language === 'go') return goParameterNames(code);
   const clean = (code || '').replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, '').replace(/#.*/g, '');
   const norm = (language || 'cpp').toLowerCase();
   
@@ -714,6 +717,10 @@ export function wrapLeetCodeExecutableCode(
   problemTitle: string = '',
   preloadedDriver?: string
 ): string {
+  if (language === 'go') {
+    return wrapGoSolution(userCode, testInput.trim(), problemTitle,
+      isDriverHarnessValid(preloadedDriver, language, userCode) ? preloadedDriver : undefined);
+  }
   const normTitle = (problemTitle || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   const cleanInput = (testInput || '').trim();
 

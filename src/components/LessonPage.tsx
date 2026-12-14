@@ -24,6 +24,8 @@ export const LessonPage: React.FC = () => {
     selectedVideo,
     setSelectedVideo,
     videoArtifacts,
+    retryVideoArtifacts,
+    setIsAuthModalOpen,
     catalogLoading,
     activeVideoQuiz,
     isGeneratingMoreQuiz,
@@ -214,6 +216,8 @@ export const LessonPage: React.FC = () => {
             videoArtifacts={videoArtifacts}
             questions={activeVideoQuiz}
             isLoading={catalogLoading}
+            onRetryNotes={() => retryVideoArtifacts()}
+            onSignIn={() => setIsAuthModalOpen(true)}
             onOpenAskAI={openAskAIWithMode}
             onQuizSubmitted={handleQuizSubmitted}
             onAttemptMoreQuestions={handleAttemptMoreQuestions}

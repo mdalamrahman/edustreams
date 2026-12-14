@@ -75,7 +75,7 @@ int main() {
     return 0;
 }
 `,
-  go: `// SDETube — Go 1.21 Sandbox
+  go: `// SDETube — Go Sandbox
 package main
 
 import "fmt"
@@ -468,7 +468,7 @@ export const CodeWorkspace: React.FC<CodeWorkspaceProps> = ({
             <option value="java">Java 17</option>
             <option value="cpp">C++ 20</option>
             <option value="javascript">JavaScript ES2022</option>
-            <option value="go">Go 1.21</option>
+            <option value="go">Go</option>
             <option value="rust">Rust 1.75</option>
             <option value="sql">PostgreSQL SQL</option>
           </select>

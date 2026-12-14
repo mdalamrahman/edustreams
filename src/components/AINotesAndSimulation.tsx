@@ -21,6 +21,7 @@ interface AINotesAndSimulationProps {
   video: Video;
   videoArtifacts?: {
     notes?: string;
+    status?: string;
     simulation_steps?: any[];
     progress_percent?: number;
     current_part?: number;
@@ -31,6 +32,8 @@ interface AINotesAndSimulationProps {
   } | null;
   questions?: QuizQuestion[];
   isLoading?: boolean;
+  onRetryNotes?: () => void;
+  onSignIn?: () => void;
   onOpenAskAI?: (mode?: 'video' | 'notes' | 'quiz' | 'code') => void;
   onQuizSubmitted?: (timeTakenSeconds: number, isCorrect: boolean) => void;
   onAttemptMoreQuestions?: () => void;
@@ -41,7 +44,9 @@ export const AINotesAndSimulation: React.FC<AINotesAndSimulationProps> = ({
   video, 
   videoArtifacts, 
   questions = [],
-  isLoading, 
+  isLoading,
+  onRetryNotes,
+  onSignIn,
   onOpenAskAI,
   onQuizSubmitted,
   onAttemptMoreQuestions,
@@ -652,19 +657,31 @@ export const AINotesAndSimulation: React.FC<AINotesAndSimulationProps> = ({
       )}
 
       {/* TAB 2: ALGOMASTER SDE NOTES */}
-      {activeTab === 'notes' && (
-        <AlgomasterNotesRenderer
-          content={videoArtifacts?.notes || `# 📘 ${cleanTitle} — SDE Study Notes\n\nStudy notes based on lecture transcript.`}
-          title={cleanTitle}
-          isFullscreen={false}
+      {activeTab === 'notes' && (videoArtifacts?.notes ? (
+        <AlgomasterNotesRenderer content={videoArtifacts.notes} title={cleanTitle} isFullscreen={false} />
+      ) : videoArtifacts?.status === 'processing' ? (
+        <AIProcessingStatusCard
+          videoTitle={cleanTitle}
+          durationSeconds={video.duration_seconds || 900}
+          progressPercent={videoArtifacts.progress_percent}
+          currentPart={videoArtifacts.current_part}
+          totalParts={videoArtifacts.total_parts}
+          stage={videoArtifacts.stage}
+          estimatedSecondsLeft={videoArtifacts.estimated_seconds_left}
         />
-      )}
+      ) : (
+        <div className="p-4 text-sm text-slate-300">
+          <p role="status">{videoArtifacts?.stage || 'Study notes are unavailable for this lesson.'}</p>
+          {videoArtifacts?.status === 'error' && <button className="mt-3 text-indigo-300 underline" onClick={onRetryNotes}>Retry generation</button>}
+          {videoArtifacts?.status === 'sign-in' && <button className="mt-3 text-indigo-300 underline" onClick={onSignIn}>Sign in</button>}
+        </div>
+      ))}
 
       {/* TAB 3: INTERACTIVE MULTI-STATE VISUAL SIMULATOR */}
       {activeTab === 'simulation' && renderSimulationStage(false)}
 
       {/* FULLSCREEN AI NOTES MODAL */}
-      {isFullscreenNotes && (
+      {isFullscreenNotes && videoArtifacts?.notes && (
         <div className="fixed inset-0 z-50 bg-slate-950/98 backdrop-blur-2xl p-3 sm:p-8 overflow-y-auto space-y-6">
           <div className="w-full flex items-center justify-between border-b border-slate-800 pb-4 px-2 sm:px-6">
             <div className="flex items-center space-x-3">
@@ -709,7 +726,7 @@ export const AINotesAndSimulation: React.FC<AINotesAndSimulationProps> = ({
           </div>
 
           <AlgomasterNotesRenderer
-            content={videoArtifacts?.notes || `# 📘 ${cleanTitle} — SDE Study Notes\n\nStudy notes based on lecture transcript.`}
+            content={videoArtifacts.notes}
             title={cleanTitle}
             isFullscreen={true}
           />

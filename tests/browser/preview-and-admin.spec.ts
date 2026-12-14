@@ -45,6 +45,39 @@ async function studentSession(page: Page) {
   await page.route('**/auth/v1/user', route => route.fulfill({ json: user }));
 }
 
+test('lesson shows a notes generation failure and renders the retried materials', async ({ page }) => {
+  await studentSession(page);
+  let retries = 0;
+  let legacyRequests = 0;
+  await page.route('**/api/artifacts/**', route => {
+    legacyRequests++;
+    return route.fulfill({ status: 404, json: {} });
+  });
+  await page.route(/\/api\/transcript\/ch-sd-02\/6006(?:\/retry)?(?:\?|$)/, route => {
+    const retry = route.request().method() === 'POST';
+    if (retry) {
+      expect(new URL(route.request().url()).pathname).toMatch(/\/6006\/retry$/);
+      expect(route.request().headers().authorization).toMatch(/^Bearer /);
+      retries++;
+      return route.fulfill({ json: {
+        status: 'completed',
+        notes: '# Factory Method\n\nLet the creator delegate construction to subclasses.',
+        transcript: 'Here is the Factory Method transcript.',
+      } });
+    }
+    return route.fulfill({ json: { status: 'error', stage: 'Study notes generation failed. Please retry.' } });
+  });
+  await page.goto('http://127.0.0.1:4173/lesson/tg-ch-sd-02-6006');
+  await page.getByRole('button', { name: 'SDE Notes', exact: true }).click();
+  await expect(page.getByText('Study notes generation failed. Please retry.')).toBeVisible();
+  await page.getByRole('button', { name: 'Retry generation' }).click();
+  await expect(page.getByText('Let the creator delegate construction to subclasses.')).toBeVisible();
+  await page.getByRole('button', { name: 'Speech Transcript' }).click();
+  await expect(page.getByText('Here is the Factory Method transcript.')).toBeVisible();
+  expect(retries).toBe(1);
+  expect(legacyRequests).toBe(0);
+});
+
 test('Resume and in-country value wait for a readable upload', async ({ page }) => {
   await studentSession(page);
   let modelRequests = 0;

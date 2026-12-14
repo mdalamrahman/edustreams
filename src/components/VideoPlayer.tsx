@@ -34,7 +34,6 @@ import { getAuthorizedStreamUrl, TELEGRAM_BACKEND_URL, VideoPlaybackError } from
 import { useApp } from '../lib/AppContext';
 import { supabase } from '../lib/supabase';
 import { getCurrentStudent } from '../lib/auth';
-import { getRealtimeTranscriptStatus, setRealtimeTranscriptStatus, sanitizeKey } from '../lib/redis';
 
 interface VideoPlayerProps {
   video: Video;
@@ -58,7 +57,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onAutoComplete
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const { setIsAuthModalOpen } = useApp();
+  const { setIsAuthModalOpen, retryVideoArtifacts } = useApp();
   const containerRef = useRef<HTMLDivElement>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -92,15 +91,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [streamAttempt, setStreamAttempt] = useState(0);
   const [isLoadingStream, setIsLoadingStream] = useState(true);
   const [showControls, setShowControls] = useState(true);
-  const [dynamicTranscript, setDynamicTranscript] = useState<string>('');
-  const [loadingTranscript, setLoadingTranscript] = useState<boolean>(false);
-  const [liveProgress, setLiveProgress] = useState<{
-    progressPercent?: number;
-    stage?: string;
-    currentPart?: number;
-    totalParts?: number;
-    estimatedSecondsLeft?: number;
-  } | null>(null);
+  const loadingTranscript = videoArtifacts?.status === 'processing';
   const [autoCompleted, setAutoCompleted] = useState(false);
   const [showRegenModal, setShowRegenModal] = useState<boolean>(false);
   const [confirmInput, setConfirmInput] = useState<string>('');
@@ -290,7 +281,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setPlaybackNeedsSignIn(false);
     setStreamError(false);
     setIsLoadingStream(true);
-    const refresh = (renew = false) => getAuthorizedStreamUrl(video.channel_id, video.telegram_message_id || 0)
+    const refresh = (renew = false) => getAuthorizedStreamUrl(video.channel_id, video.telegram_message_id || 0, video.telegram_chat_id)
       .then(url => {
         if (cancelled) return;
         const player = videoRef.current;
@@ -313,7 +304,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     void refresh();
     const timer = setInterval(() => { void refresh(true); }, 20 * 60 * 1000);
     return () => { cancelled = true; clearInterval(timer); };
-  }, [video.channel_id, video.telegram_message_id, streamAttempt]);
+  }, [video.channel_id, video.telegram_message_id, video.telegram_chat_id, streamAttempt]);
   useEffect(() => {
     if (!playbackNeedsSignIn) return;
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
@@ -322,6 +313,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => subscription.unsubscribe();
   }, [playbackNeedsSignIn]);
   const activeStreamSrc = primaryStreamSrc;
+  useEffect(() => {
+    if (!activeStreamSrc || !isLoadingStream) return;
+    const timeout = setTimeout(() => {
+      setStreamError(true);
+      setIsLoadingStream(false);
+    }, 30_000);
+    return () => clearTimeout(timeout);
+  }, [activeStreamSrc, isLoadingStream]);
   const [isBuffering, setIsBuffering] = useState<boolean>(false);
   const [showResumeToast, setShowResumeToast] = useState<boolean>(false);
   const [savedResumeTime, setSavedResumeTime] = useState<number>(0);
@@ -560,202 +559,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => videoEl.removeEventListener('timeupdate', handleTimeUpdate);
   }, [video.id, autoCompleted, onAutoComplete, video.duration_seconds]);
 
-  // Quick Check: If transcript / payload exists, render immediately; otherwise show realtime progress across all tabs
-  useEffect(() => {
-    const cleanTitle = (video.title || 'Lecture').replace(/\.(mp4|mkv|webm|avi|mov)$/i, '');
-    const durationMins = Math.max(5, Math.round((video.duration_seconds || 900) / 60));
-    const cacheKey = `edustream_transcript_${video.id || cleanTitle}_v3`;
-
-    // 1. Instant Memory / Props Check
-    if (videoArtifacts?.transcript && videoArtifacts.transcript.length > 50) {
-      setDynamicTranscript(videoArtifacts.transcript);
-      setLoadingTranscript(false);
-      try { localStorage.setItem(cacheKey, videoArtifacts.transcript); } catch {}
-      return;
-    }
-
-    if (video.transcript && video.transcript.length > 50 && !video.transcript.includes('Ingested from')) {
-      setDynamicTranscript(video.transcript);
-      setLoadingTranscript(false);
-      try { localStorage.setItem(cacheKey, video.transcript); } catch {}
-      return;
-    }
-
-    // 2. Instant Local Storage Check
-    const savedTranscript = localStorage.getItem(cacheKey);
-    if (savedTranscript && !savedTranscript.includes('Section 1: Core Principles & Definitions') && savedTranscript.length > 50) {
-      setDynamicTranscript(savedTranscript);
-      setLoadingTranscript(false);
-      return;
-    }
-
-    // 3. Fast Backend / Cloudflare R2 / SQLite Check
-    setLoadingTranscript(true);
-    let isCancelled = false;
-    let pollInterval: any = null;
-
-    const fetchTranscript = async (): Promise<boolean> => {
-      try {
-        const url = `${TELEGRAM_BACKEND_URL}/api/transcript/${video.channel_id}/${video.telegram_message_id}?title=${encodeURIComponent(cleanTitle)}&duration=${durationMins}`;
-        const resp = await fetch(url, { signal: AbortSignal.timeout(12000) });
-        if (!resp.ok) return false;
-        const data = await resp.json();
-        
-        if (!isCancelled && data?.transcript && data.transcript.length > 50) {
-          setDynamicTranscript(data.transcript);
-          setLoadingTranscript(false);
-          try { localStorage.setItem(cacheKey, data.transcript); } catch {}
-          if (pollInterval) clearInterval(pollInterval);
-          return true;
-        }
-      } catch (err) {
-        console.warn('[fetchTranscript Notice]:', err);
-      }
-      return false;
-    };
-
-    fetchTranscript();
-
-    // Listen to realtime custom events from Redis/App
-    const handleStatusEvent = (e: any) => {
-      if (isCancelled) return;
-      const detail = e.detail;
-      if (!detail) return;
-      const targetKey = sanitizeKey(video.id || `${video.channel_id}_${video.telegram_message_id}`);
-      if (detail.key === targetKey || detail.videoId === video.id || (detail.msgId && String(detail.msgId) === String(video.telegram_message_id))) {
-        if (detail.transcript && detail.transcript.length > 50) {
-          setDynamicTranscript(detail.transcript);
-          setLoadingTranscript(false);
-          if (pollInterval) clearInterval(pollInterval);
-        } else if (detail.status === 'completed' || detail.hasArtifacts || detail.progressPercent >= 100) {
-          fetchTranscript().then((gotIt) => {
-            if (gotIt && pollInterval) clearInterval(pollInterval);
-          });
-        } else {
-          setLiveProgress({
-            progressPercent: detail.progressPercent,
-            stage: detail.stage,
-            currentPart: detail.currentPart,
-            totalParts: detail.totalParts,
-            estimatedSecondsLeft: detail.estimatedSecondsLeft
-          });
-        }
-      }
-    };
-    if (typeof window !== 'undefined') {
-      window.addEventListener('sdetube_transcript_status_updated', handleStatusEvent);
-    }
-
-    let attempts = 0;
-    // Poll status while loading to update live progress bar and auto-fetch once ready
-    pollInterval = setInterval(async () => {
-      if (isCancelled || attempts > 60) {
-        if (pollInterval) clearInterval(pollInterval);
-        return;
-      }
-      attempts += 1;
-
-      // 1. Check Upstash Redis first for realtime status
-      try {
-        const redisStatus = await getRealtimeTranscriptStatus(
-          video.id || `${video.channel_id}_${video.telegram_message_id}`,
-          video.channel_id,
-          video.telegram_message_id,
-          cleanTitle
-        );
-        if (redisStatus && !isCancelled) {
-          setLiveProgress({
-            progressPercent: redisStatus.progressPercent,
-            stage: redisStatus.stage,
-            currentPart: redisStatus.currentPart,
-            totalParts: redisStatus.totalParts,
-            estimatedSecondsLeft: redisStatus.estimatedSecondsLeft
-          });
-          if (redisStatus.status === 'completed' || redisStatus.hasArtifacts || redisStatus.progressPercent >= 100 || (redisStatus.transcriptSnippet && redisStatus.transcriptSnippet.length > 50)) {
-            const gotIt = await fetchTranscript();
-            if (gotIt) {
-              if (pollInterval) clearInterval(pollInterval);
-              return;
-            }
-          }
-        }
-      } catch (_) {}
-
-      // 2. Fallback to Telegram backend route
-      try {
-        const statusUrl = `${TELEGRAM_BACKEND_URL}/api/transcript/status/${video.channel_id}/${video.telegram_message_id}?title=${encodeURIComponent(cleanTitle)}&duration=${durationMins}`;
-        const resp = await fetch(statusUrl, { signal: AbortSignal.timeout(4000) });
-        if (resp.ok && !isCancelled) {
-          const statusData = await resp.json();
-          if (statusData) {
-            setLiveProgress({
-              progressPercent: Number(statusData.progress_percent || 0),
-              stage: statusData.stage,
-              currentPart: statusData.current_part,
-              totalParts: statusData.total_parts,
-              estimatedSecondsLeft: statusData.estimated_seconds_left
-            });
-            if (statusData.status === 'completed' || statusData.has_artifacts || Number(statusData.progress_percent || 0) >= 100 || (statusData.transcript && statusData.transcript.length > 50)) {
-              const gotIt = await fetchTranscript();
-              if (gotIt && pollInterval) {
-                clearInterval(pollInterval);
-              }
-            }
-          }
-        }
-      } catch {}
-    }, 2500);
-
-    return () => {
-      isCancelled = true;
-      if (pollInterval) clearInterval(pollInterval);
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('sdetube_transcript_status_updated', handleStatusEvent);
-      }
-    };
-  }, [video.id, video.title, video.channel_id, video.telegram_message_id, video.duration_seconds, videoArtifacts?.transcript, video.transcript]);
-
   const handleRegenerateTranscript = () => {
     setShowRegenModal(false);
     setConfirmInput('');
-    const cleanTitle = (video.title || 'Lecture').replace(/\.(mp4|mkv|webm|avi|mov)$/i, '');
-    const durationMins = Math.max(5, Math.round((video.duration_seconds || 900) / 60));
-    const cacheKey = `edustream_transcript_${video.id || cleanTitle}_v2`;
-
-    // Clear local storage cache
-    localStorage.removeItem(cacheKey);
-    localStorage.removeItem(`edustream_transcript_${video.id || cleanTitle}`);
-    setLoadingTranscript(true);
-
-    // Set realtime status in Upstash Redis
-    setRealtimeTranscriptStatus(video.id || `${video.channel_id}_${video.telegram_message_id}`, {
-      title: cleanTitle,
-      status: 'extracting_audio',
-      progressPercent: 10,
-      stage: 'Starting fresh audio extraction & Whisper STT pipeline'
-    }, false).catch(() => {});
-
-    const url = `${TELEGRAM_BACKEND_URL}/api/transcript/${video.channel_id}/${video.telegram_message_id}?title=${encodeURIComponent(cleanTitle)}&duration=${durationMins}&force=true`;
-    fetch(url)
-      .then((r) => r.json())
-      .then((data) => {
-        if (data?.transcript) {
-          setDynamicTranscript(data.transcript);
-          localStorage.setItem(cacheKey, data.transcript);
-
-          // Mark completed in Redis and sync with DB
-          setRealtimeTranscriptStatus(video.id || `${video.channel_id}_${video.telegram_message_id}`, {
-            title: cleanTitle,
-            status: 'completed',
-            progressPercent: 100,
-            hasArtifacts: true,
-            stage: 'Completed',
-            transcriptSnippet: data.transcript.slice(0, 200)
-          }, true).catch(() => {});
-        }
-      })
-      .catch((err) => console.warn('[Regenerate Transcript Notice]:', err))
-      .finally(() => setLoadingTranscript(false));
+    retryVideoArtifacts(true);
   };
 
   return (
@@ -866,7 +673,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             </p>
             {streamError ? (
               <>
-                {playbackNeedsSignIn && <p role="alert" className="mt-2 text-sm">Your session is missing or expired. Sign in again to play this lesson.</p>}
+                <p role="alert" className="mt-2 text-sm">{playbackNeedsSignIn ? 'Your session is missing or expired. Sign in again to play this lesson.' : 'The video stream did not load. Please retry.'}</p>
                 <button
                   onClick={playbackNeedsSignIn ? () => setIsAuthModalOpen(true) : handleReconnect}
                   className="mt-3 inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold shadow-lg shadow-indigo-600/30 transition-all"
@@ -920,10 +727,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 }
               }}
               onLoadedMetadata={handleLoadedMetadata}
-              onError={(e) => {
-                console.warn('Video Stream error:', e);
-                handleVideoError();
-              }}
+              onError={handleVideoError}
               className="w-full h-full object-contain"
             />
 
@@ -1271,30 +1075,30 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 <Sparkles className="w-3.5 h-3.5 text-purple-400" />
                 SDETube Speech-to-Text Verbatim Transcript
               </span>
-              <button
+              {isAdmin && <button
                 onClick={() => setShowRegenModal(true)}
                 disabled={loadingTranscript}
                 className="flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-purple-950 hover:bg-purple-900 border border-purple-700/60 text-purple-300 font-bold transition-all text-[11px]"
                 title="Force regenerate transcript and AI content (Requires 'i am sure' typing)"
               >
                 <RefreshCw className={`w-3 h-3 ${loadingTranscript ? 'animate-spin' : ''}`} />
-                <span>{loadingTranscript ? 'Regenerating...' : 'Regenerate Transcript'}</span>
-              </button>
+                <span>{loadingTranscript ? 'Generating...' : 'Regenerate Transcript'}</span>
+              </button>}
             </div>
             <div className="max-h-72 overflow-y-auto whitespace-pre-line leading-relaxed pr-1">
-              {loadingTranscript && !videoArtifacts?.transcript && !dynamicTranscript && (!video.transcript || video.transcript.includes('Ingested from')) ? (
-                <AIProcessingStatusCard 
-                  videoTitle={video.title || 'Lecture'} 
-                  durationSeconds={video.duration_seconds || 900} 
-                  progressPercent={liveProgress?.progressPercent ?? videoArtifacts?.progress_percent}
-                  currentPart={liveProgress?.currentPart ?? videoArtifacts?.current_part}
-                  totalParts={liveProgress?.totalParts ?? videoArtifacts?.total_parts}
-                  stage={liveProgress?.stage ?? videoArtifacts?.stage}
-                  estimatedSecondsLeft={liveProgress?.estimatedSecondsLeft ?? videoArtifacts?.estimated_seconds_left}
+              {videoArtifacts?.transcript || (loadingTranscript ? (
+                <AIProcessingStatusCard
+                  videoTitle={video.title || 'Lecture'}
+                  durationSeconds={video.duration_seconds || 900}
+                  progressPercent={videoArtifacts?.progress_percent}
+                  currentPart={videoArtifacts?.current_part}
+                  totalParts={videoArtifacts?.total_parts}
+                  stage={videoArtifacts?.stage}
+                  estimatedSecondsLeft={videoArtifacts?.estimated_seconds_left}
                 />
               ) : (
-                videoArtifacts?.transcript || dynamicTranscript || (video.transcript && !video.transcript.includes('Ingested from') ? video.transcript : 'SDETube AI Speech Engine processing verbatim lecture transcript...')
-              )}
+                <span>{videoArtifacts?.stage || 'The lecture transcript is unavailable.'}</span>
+              ))}
             </div>
           </div>
         ) : activeTab === 'student_notes' ? (

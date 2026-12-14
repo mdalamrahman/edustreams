@@ -43,6 +43,7 @@ export interface Video {
   channel_id: string;
   telegram_file_id: string;
   telegram_message_id?: number;
+  telegram_chat_id?: number;
   telegram_caption: string;
   title: string;
   duration_seconds: number;

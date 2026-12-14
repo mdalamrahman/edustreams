@@ -1,4 +1,5 @@
 from __future__ import annotations
+from lecture_notes import has_study_notes
 import os
 import io
 import re
@@ -176,12 +177,12 @@ def get_sqlite_conn(timeout: float = 30.0) -> sqlite3.Connection:
 class VideoChunkLRUCache:
     """In-memory sliding RAM cache for 512KB MTProto chunks to prevent Telegram FloodWait."""
     def __init__(self, max_blocks: int = 32):
-        self.cache: Dict[Tuple[str, int, int], bytes] = {}
-        self.keys: List[Tuple[str, int, int]] = []
+        self.cache: Dict[Tuple[str, int, Optional[int], int], bytes] = {}
+        self.keys: List[Tuple[str, int, Optional[int], int]] = []
         self.max_blocks = max_blocks
         self.lock = asyncio.Lock()
 
-    async def get(self, key: Tuple[str, int, int]) -> Optional[bytes]:
+    async def get(self, key: Tuple[str, int, Optional[int], int]) -> Optional[bytes]:
         async with self.lock:
             if key in self.cache:
                 if key in self.keys:
@@ -190,7 +191,7 @@ class VideoChunkLRUCache:
                 return self.cache[key]
             return None
 
-    async def put(self, key: Tuple[str, int, int], data: bytes) -> None:
+    async def put(self, key: Tuple[str, int, Optional[int], int], data: bytes) -> None:
         async with self.lock:
             self.cache[key] = data
             if key in self.keys:
@@ -648,9 +649,10 @@ def fetch_from_sqlite(chat_id: str, msg_id: int, title: str) -> Optional[dict]:
         cursor.execute("""
             SELECT cache_key, chat_id, msg_id, title, transcript, provider, notes, mcqs_json, coding_problem_json, simulation_steps_json, status, progress_percent
             FROM lecture_artifacts
-            WHERE cache_key = ? OR msg_id = ? OR title = ? OR title LIKE ?
+            WHERE cache_key = ? OR (chat_id = ? AND msg_id = ?)
+            ORDER BY CASE WHEN cache_key = ? THEN 0 ELSE 1 END
             LIMIT 1
-        """, (cache_key, int(msg_id) if str(msg_id).isdigit() else 0, clean_title, f"%{clean_title}%"))
+        """, (cache_key, chat_id, msg_id, cache_key))
         row = cursor.fetchone()
         conn.close()
         if row and row[4] and len(row[4].strip()) > 120:
@@ -777,7 +779,7 @@ def sync_artifacts_to_supabase(data: dict):
     r2_key = r2_storage.upload_artifact_payload(file_id, data)
     
     # 2. Supabase Lightweight Metadata Indexing
-    if not SUPABASE_URL or not SUPABASE_KEY or "edustream-demo.supabase.co" in SUPABASE_URL:
+    if not r2_key or not SUPABASE_URL or not SUPABASE_KEY or "edustream-demo.supabase.co" in SUPABASE_URL:
         return
     try:
         payload = {
@@ -834,13 +836,6 @@ def fetch_artifacts_from_supabase(chat_id: str, msg_id: int, title: str) -> Opti
         resp = session.get(url, timeout=4)
         if resp.status_code == 200:
             rows = resp.json()
-            if not rows or len(rows) == 0:
-                # Fallback: search by title
-                url_title = f"{SUPABASE_URL}/rest/v1/videos?title=ilike.*{requests.utils.quote(clean_title)}*&select=*"
-                resp_title = session.get(url_title, timeout=4)
-                if resp_title.status_code == 200:
-                    rows = resp_title.json()
-
             if rows and len(rows) > 0:
                 row = rows[0]
                 tr = row.get("transcript") or ""
@@ -848,7 +843,7 @@ def fetch_artifacts_from_supabase(chat_id: str, msg_id: int, title: str) -> Opti
 
                 # If Supabase has an R2 pointer or raw transcript
                 if tr.startswith("R2_POINTER:") or (isinstance(qj, dict) and qj.get("r2_storage_key")):
-                    r2_key = qj.get("r2_storage_key") if isinstance(qj, dict) else tr.replace("R2_POINTER:", "")
+                    r2_key = (qj.get("r2_storage_key") if isinstance(qj, dict) else None) or tr.removeprefix("R2_POINTER:")
                     r2_fetched = r2_storage.fetch_artifact_payload(r2_key.replace("payloads/", "").replace(".json", ""))
                     if r2_fetched and r2_fetched.get("transcript"):
                         save_to_sqlite(r2_fetched)
@@ -1478,59 +1473,7 @@ async def read_root_and_health():
 
 @app.get("/api/transcript/status/{chat_id}/{msg_id}")
 async def get_transcript_status_route(chat_id: str, msg_id: int, title: Optional[str] = None, duration: Optional[int] = 15):
-    cache_key = f"{chat_id}_{msg_id}"
-    clean_title = (title or f"Lecture Post #{msg_id}").replace(".mp4", "").replace(".mkv", "").replace("_", " ").strip()
-    dur_mins = max(3, duration or 15)
-
-    # 1. If actively processing in background, return live job state immediately (0ms instant response)
-    job_info = active_transcription_jobs.get(cache_key)
-    if job_info and job_info.get("status") == "processing":
-        update_transcript_status_in_redis(chat_id, msg_id, job_info)
-        return job_info
-
-    # 2. Fast RAM & SQLite Cache Check
-    cache = load_ai_cache()
-    cached_obj = cache.get(cache_key) or cache.get(f"tg-{chat_id}-{msg_id}") or cache.get(str(msg_id)) or cache.get(clean_title) or cache.get(clean_title.lower())
-    
-    if not cached_obj:
-        cached_obj = fetch_from_sqlite(chat_id, msg_id, clean_title)
-
-    if cached_obj and cached_obj.get("transcript") and len(cached_obj.get("transcript", "").strip()) > 120:
-        completed_job = {
-            "status": "completed",
-            "progress_percent": 100.0,
-            "current_part": 30,
-            "total_parts": 30,
-            "stage": "Completed",
-            "has_artifacts": True,
-            "estimated_seconds_left": 0
-        }
-        update_transcript_status_in_redis(chat_id, msg_id, completed_job)
-        return completed_job
-
-    # 3. If finished job is recorded in memory
-    if job_info and job_info.get("status") == "completed":
-        update_transcript_status_in_redis(chat_id, msg_id, job_info)
-        return job_info
-
-    # 4. If background task is not yet running, spawn it in the background!
-    if cache_key not in active_background_tasks or active_background_tasks[cache_key].done():
-        print(f"[EduStream Background Start] Auto-starting background pipeline for {cache_key}...")
-        active_background_tasks[cache_key] = asyncio.create_task(
-            process_lecture_pipeline_task(chat_id, msg_id, clean_title, dur_mins)
-        )
-
-    job = active_transcription_jobs.get(cache_key, {
-        "status": "processing",
-        "progress_percent": 5.0,
-        "current_part": 1,
-        "total_parts": 30,
-        "stage": "Initializing audio extraction pipe",
-        "has_artifacts": False,
-        "estimated_seconds_left": 40
-    })
-    update_transcript_status_in_redis(chat_id, msg_id, job)
-    return job
+    return await lecture_artifact_state(chat_id, msg_id, title, duration)
 
 
 def clean_html_entities(text: str) -> str:
@@ -5491,11 +5434,11 @@ TITLE_SEARCH_MAP = {
 
 
 MOCK_CHANNEL_ID_MAP = {
-    "ch-dsa-01": -1004390749731,
-    "ch-sd-02": -1004329144420,
-    "ch-dbms-03": -1004332462419,
-    "ch-cn-04": -1004308430774,
-    "ch-hld-05": -5501631117,
+    "ch-dsa-01": CHANNEL_IDS["DSA"],
+    "ch-sd-02": CHANNEL_IDS["System Design"],
+    "ch-dbms-03": CHANNEL_IDS["DBMS"],
+    "ch-cn-04": CHANNEL_IDS["Computer Networks"],
+    "ch-hld-05": CHANNEL_IDS["High Level Design"],
 }
 
 
@@ -5748,8 +5691,6 @@ async def get_channel_catalog(chat_id: str, limit: int = 0):
 # -------------------------------------------------------------------
 
 REQUEST_SIZE = 512 * 1024        # 512KB per Telethon MTProto chunk (strictly valid for Telegram MTProto)
-MAX_HTTP_RANGE_BYTES = 2 * 1024 * 1024 # Cap single HTTP 206 response window at 2MB to prevent worker freeze
-
 ALLOWED_STREAM_CHANNELS = {
     -1004390749731, -1004329144420, -1004332462419, -1004308430774, -5501631117,
     4390749731, 4329144420, 4332462419, 4308430774, 5501631117,
@@ -5762,183 +5703,74 @@ ALLOWED_STREAM_CHANNELS = {
 @app.api_route("/stream/{chat_id}/{msg_id}", methods=["GET", "HEAD"])
 @app.api_route("/api/stream/{chat_id}/{msg_id}", methods=["GET", "HEAD"])
 async def stream_telegram_video(chat_id: str, msg_id: int, request: Request):
-    """
-    Streams actual video bytes from local disk storage if available,
-    otherwise fetches from Telegram Datacenters via Telethon MTProto.
-    Supports HTTP 206 Partial Content range requests and HEAD probe requests.
-    Enforces channel allowlist to prevent IDOR and caps window to 2MB.
-    """
-    real_chat_id = MOCK_CHANNEL_ID_MAP.get(chat_id, chat_id)
+    """Serve the requested lesson from local storage or Telegram with exact range bounds."""
+    from media_stream import telegram_range, video_range
 
-    # 0. Telegram Channel IDOR Prevention Check
-    is_allowed = chat_id in ALLOWED_STREAM_CHANNELS or real_chat_id in ALLOWED_STREAM_CHANNELS
-    if not is_allowed:
-        try:
-            if int(str(real_chat_id).strip()) in ALLOWED_STREAM_CHANNELS:
-                is_allowed = True
-        except (ValueError, TypeError):
-            pass
-    if not is_allowed and not os.getenv("ALLOW_ALL_CHANNELS"):
+    real_chat_id = MOCK_CHANNEL_ID_MAP.get(chat_id, chat_id)
+    try:
+        channel_number = int(real_chat_id)
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=404, detail="Lecture channel not found")
+    if channel_number not in ALLOWED_STREAM_CHANNELS and channel_number not in CHANNEL_IDS.values():
         raise HTTPException(status_code=403, detail="Unauthorized channel access")
 
-    # 1. Check if video file is already stored locally on disk (e.g. C:\Users\User\Desktop\edustreamfiles)
-    local_filename = f"video_{real_chat_id}_{msg_id}.mp4"
+    local_filename = f"video_{channel_number}_{msg_id}.mp4"
     local_file_path = os.path.join(MEDIA_STORAGE_DIR, local_filename)
-
-    if os.path.exists(local_file_path) and os.path.getsize(local_file_path) > 0:
+    from_disk = os.path.isfile(local_file_path) and os.path.getsize(local_file_path) > 0
+    client = doc = None
+    if from_disk:
         file_size = os.path.getsize(local_file_path)
         mime_type = "video/mp4"
-
-        range_header = request.headers.get("range")
-        if range_header:
-            range_str = range_header.replace("bytes=", "")
-            parts = range_str.split("-")
-            start = int(parts[0]) if parts[0] else 0
-            if len(parts) > 1 and parts[1]:
-                req_end = int(parts[1])
-                end = min(req_end, start + MAX_HTTP_RANGE_BYTES - 1, file_size - 1)
-            else:
-                end = min(start + MAX_HTTP_RANGE_BYTES - 1, file_size - 1)
-        else:
-            start = 0
-            end = min(MAX_HTTP_RANGE_BYTES - 1, file_size - 1)
-
-        end = min(end, file_size - 1)
-        if start >= file_size or start > end:
-            raise HTTPException(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
-
-        chunk_size = end - start + 1
-
-        headers = {
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-            "Access-Control-Allow-Headers": "*",
-            "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges, Content-Type",
-            "Content-Range": f"bytes {start}-{end}/{file_size}",
-            "Accept-Ranges": "bytes",
-            "Content-Length": str(chunk_size),
-            "Content-Type": mime_type,
-            "Cache-Control": "public, max-age=2592000, s-maxage=2592000, immutable",
-            "X-EduStream-Source": "LocalDiskStorage",
-        }
-
-        if request.method == "HEAD":
-            return Response(content=b"", status_code=206 if range_header else 200, headers=headers)
-
-        async def generate_from_disk():
-            with open(local_file_path, "rb") as f:
-                f.seek(start)
-                remaining = chunk_size
-                while remaining > 0:
-                    read_bytes = min(remaining, 128 * 1024)
-                    chunk = f.read(read_bytes)
-                    if not chunk:
-                        break
-                    yield chunk
-                    remaining -= len(chunk)
-
-        return StreamingResponse(generate_from_disk(), status_code=206, headers=headers)
-
-    # 2. Local disk cache miss: stream from Telegram MTProto
-    try:
-        client = await get_client()
-        entity = await resolve_channel_peer(chat_id)
-        msg = None
+    else:
         try:
-            msg = await client.get_messages(entity, ids=msg_id)
-        except Exception as e:
-            print(f"[Stream] Notice: get_messages failed for msg {msg_id} in {chat_id}: {e}")
-
-        if not msg or not msg.media or not isinstance(msg.media, MessageMediaDocument):
-            print(f"[Stream] Msg {msg_id} not found in {chat_id}. Finding latest video fallback...")
-            is_bot_client = (await client.is_bot()) if hasattr(client, "is_bot") else True
-            if not is_bot_client:
-                async for m in client.iter_messages(entity, limit=30):
-                    if m and m.media and isinstance(m.media, MessageMediaDocument):
-                        doc_temp = m.media.document
-                        if doc_temp:
-                            mime_temp = doc_temp.mime_type or ""
-                            fname_temp = next((a.file_name for a in (doc_temp.attributes or []) if isinstance(a, DocumentAttributeFilename)), "")
-                            if (any(isinstance(a, DocumentAttributeVideo) for a in (doc_temp.attributes or [])) or mime_temp.startswith("video/") or fname_temp.lower().endswith((".mp4", ".mkv", ".webm"))):
-                                msg = m
-                                print(f"[Stream Fallback] Using latest channel video msg #{m.id}")
-                                break
-            else:
-                for r in range(1000, 0, -100):
-                    ids_fallback = list(range(max(1, r - 99), r + 1))
-                    try:
-                        fmsgs = await client.get_messages(entity, ids=ids_fallback)
-                        for fm in (fmsgs or []):
-                            if fm and fm.media and isinstance(fm.media, MessageMediaDocument):
-                                doc_temp = fm.media.document
-                                if doc_temp:
-                                    mime_temp = doc_temp.mime_type or ""
-                                    fname_temp = next((a.file_name for a in (doc_temp.attributes or []) if isinstance(a, DocumentAttributeFilename)), "")
-                                    if (any(isinstance(a, DocumentAttributeVideo) for a in (doc_temp.attributes or [])) or mime_temp.startswith("video/") or fname_temp.lower().endswith((".mp4", ".mkv", ".webm"))):
-                                        msg = fm
-                                        print(f"[Stream Fallback] Using bot channel video msg #{fm.id}")
-                                        break
-                        if msg:
-                            break
-                    except Exception:
-                        pass
-
-        if not msg or not msg.media or not isinstance(msg.media, MessageMediaDocument):
-            raise HTTPException(status_code=404, detail=f"No video media found in channel {chat_id}")
-
+            async with asyncio.timeout(15):
+                client = await get_client()
+                entity = await resolve_channel_peer(channel_number)
+                msg = await client.get_messages(entity, ids=msg_id)
+        except Exception as error:
+            print(f"[Stream] Could not retrieve lecture {channel_number}/{msg_id}: {type(error).__name__}")
+            raise HTTPException(status_code=503, detail="Video source unavailable") from error
+        if not msg or not isinstance(msg.media, MessageMediaDocument):
+            raise HTTPException(status_code=404, detail="Video not found for this lecture")
         doc = msg.media.document
+        if not doc or not getattr(doc, "size", 0):
+            raise HTTPException(status_code=404, detail="Video not found for this lecture")
         file_size = doc.size
         mime_type = doc.mime_type or "video/mp4"
 
-        # Parse Range header with 2MB maximum window cap
-        range_header = request.headers.get("range")
-        if range_header:
-            range_str = range_header.replace("bytes=", "")
-            parts = range_str.split("-")
-            start = int(parts[0]) if parts[0] else 0
-            if len(parts) > 1 and parts[1]:
-                req_end = int(parts[1])
-                end = min(req_end, start + MAX_HTTP_RANGE_BYTES - 1, file_size - 1)
-            else:
-                end = min(start + MAX_HTTP_RANGE_BYTES - 1, file_size - 1)
-        else:
-            start = 0
-            end = min(MAX_HTTP_RANGE_BYTES - 1, file_size - 1)
+    range_header = request.headers.get("range")
+    try:
+        start, end = video_range(range_header, file_size)
+    except ValueError:
+        raise HTTPException(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+    length = end - start + 1
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(length),
+        "Content-Type": mime_type,
+        "Cache-Control": "private, no-store",
+    }
+    if range_header:
+        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+    status = 206 if range_header else 200
+    if request.method == "HEAD":
+        return Response(status_code=status, headers=headers)
 
-        end = min(end, file_size - 1)
-        if start >= file_size or start > end:
-            raise HTTPException(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+    def generate_from_disk():
+        with open(local_file_path, "rb") as file:
+            file.seek(start)
+            remaining = length
+            while remaining:
+                chunk = file.read(min(remaining, 128 * 1024))
+                if not chunk:
+                    raise IOError("Video ended before the requested range")
+                yield chunk
+                remaining -= len(chunk)
 
-        chunk_size = end - start + 1
-
-        headers = {
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-            "Access-Control-Allow-Headers": "*",
-            "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges, Content-Type",
-            "Content-Range": f"bytes {start}-{end}/{file_size}",
-            "Accept-Ranges": "bytes",
-            "Content-Length": str(chunk_size),
-            "Content-Type": mime_type,
-            "Cache-Control": "public, max-age=2592000, s-maxage=2592000, immutable",
-            "X-EduStream-Source": "TelegramMTProto",
-        }
-
-        if request.method == "HEAD":
-            return Response(content=b"", status_code=206 if range_header else 200, headers=headers)
-
-        from media_stream import telegram_range
-
-        return StreamingResponse(
-            telegram_range(client, doc, real_chat_id, msg_id, start, chunk_size, _video_chunk_cache, REQUEST_SIZE),
-            status_code=206, headers=headers,
-        )
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"[Stream] Error for chat={chat_id} msg={msg_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Stream error: {str(e)}")
+    chunks = generate_from_disk() if from_disk else telegram_range(
+        client, doc, channel_number, msg_id, start, length, _video_chunk_cache, REQUEST_SIZE
+    )
+    return StreamingResponse(chunks, status_code=status, headers=headers)
 
 
 # -------------------------------------------------------------------
@@ -6481,7 +6313,7 @@ Return a JSON object with EXACTLY these 4 keys:
             "Authorization": f"Bearer {MISTRAL_API_KEY}",
             "Content-Type": "application/json"
         }
-        for mistral_model in ["codestral-latest", "ministral-8b-latest"]:
+        for mistral_model in ["mistral-large-latest", "mistral-small-latest"]:
             payload = {
                 "model": mistral_model,
                 "response_format": {"type": "json_object"},
@@ -6493,7 +6325,10 @@ Return a JSON object with EXACTLY these 4 keys:
                 resp = requests.post(url, headers=headers, json=payload, timeout=75)
                 if resp.status_code == 200:
                     raw_content = resp.json()["choices"][0]["message"]["content"]
-                    data = json.loads(raw_content)
+                    candidate = json.loads(raw_content)
+                    if not has_study_notes(candidate):
+                        continue
+                    data = candidate
                     print(f"[EduStream AI Engine Success] Mistral {mistral_model} generated Algomaster-grade notes, MCQs & interview questions for '{title}'")
                     break
                 else:
@@ -6508,7 +6343,7 @@ Return a JSON object with EXACTLY these 4 keys:
             "Authorization": f"Bearer {GROQ_API_KEY}",
             "Content-Type": "application/json"
         }
-        for groq_model in ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"]:
+        for groq_model in ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]:
             payload = {
                 "model": groq_model,
                 "response_format": {"type": "json_object"},
@@ -6520,7 +6355,10 @@ Return a JSON object with EXACTLY these 4 keys:
                 resp = requests.post(url, headers=headers, json=payload, timeout=60)
                 if resp.status_code == 200:
                     raw_content = resp.json()["choices"][0]["message"]["content"]
-                    data = json.loads(raw_content)
+                    candidate = json.loads(raw_content)
+                    if not has_study_notes(candidate):
+                        continue
+                    data = candidate
                     print(f"[EduStream AI Engine Success] Groq {groq_model} generated notes & interview artifacts for '{title}'")
                     break
                 else:
@@ -6529,36 +6367,12 @@ Return a JSON object with EXACTLY these 4 keys:
                 print(f"[Groq AI Fallback Notice ({groq_model})]: {e}")
 
     if not data:
-        data = {
-            "notes": f"# {title}\n\nStudy notes based on lecture transcript.",
-            "mcqs": [
-                {
-                    "question": f"What is the primary architectural concept taught in {title}?",
-                    "options": ["Single Responsibility Principle", "System Scalability", "Algorithmic Efficiency", "Database Normalization"],
-                    "correct_answer": 0,
-                    "explanation": "Discussed in depth during the video lecture."
-                }
-            ],
-            "coding_problem": {
-                "title": f"{title} Implementation Challenge",
-                "problem_statement": f"Implement the optimal solution for concepts discussed in {title}.",
-                "starter_code_python": "def solve():\n    pass\n",
-                "starter_code_cpp": "#include <iostream>\nusing namespace std;\n\nint main() {\n    return 0;\n}\n",
-                "solution_code_cpp": "// Solution implementation\n"
-            },
-            "simulation_steps": [
-                {
-                    "title": "Step 1: Context Initialization",
-                    "desc": f"Initializing algorithm execution context for {title}.",
-                    "array": [1, 2, 3, 4],
-                    "activeIndices": [0],
-                    "status": "Initialized"
-                }
-            ]
-        }
+        raise RuntimeError("Notes providers did not return study notes")
 
     # Normalize MCQs to guarantee id, type: 'MCQ', options, and correct_answer
-    raw_mcqs = data.get("mcqs", [])
+    raw_mcqs = data.get("mcqs")
+    if not isinstance(raw_mcqs, list):
+        raw_mcqs = []
     normalized_mcqs = []
     for idx, m in enumerate(raw_mcqs):
         if isinstance(m, dict) and m.get("question"):
@@ -6598,7 +6412,7 @@ Return a JSON object with EXACTLY these 4 keys:
 # ASYNC BACKGROUND PIPELINE WORKER (Keeps running even if user leaves page)
 # -------------------------------------------------------------------
 
-async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: str, dur_mins: int):
+async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: str, dur_mins: int, transcript=None):
     """
     Executes in the background independently of any HTTP request.
     Streams complete video audio → zero-disk FFmpeg pipe → Groq Whisper STT → Mistral AI synthesis.
@@ -6607,7 +6421,7 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
     cache_key = f"{chat_id}_{msg_id}"
     provider_name = "EduStream AI Speech Engine"
     stt_error_msg = None
-    real_stt_transcript = None
+    real_stt_transcript = transcript
 
     try:
         active_transcription_jobs[cache_key] = {
@@ -6619,10 +6433,10 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
             "has_artifacts": False,
             "estimated_seconds_left": 40
         }
-        update_transcript_status_in_redis(chat_id, msg_id, active_transcription_jobs[cache_key])
+        await asyncio.to_thread(update_transcript_status_in_redis, chat_id, msg_id, active_transcription_jobs[cache_key])
 
         # 1. REAL TELEGRAM VIDEO FULL AUDIO WHISPER STT: Zero-disk FFmpeg pipe
-        if GROQ_API_KEY:
+        if not real_stt_transcript and GROQ_API_KEY:
             try:
                 client = await get_client()
                 channel_peer = await resolve_channel_peer(chat_id)
@@ -6633,7 +6447,7 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
                         doc_size = getattr(doc, 'size', 0) or (20 * 1024 * 1024)
                         chunk_size = 512 * 1024  # 512KB high-speed MTProto chunks
                         # Stream FULL video file into FFmpeg to extract complete speech without cut-off
-                        stream_target_bytes = min(doc_size, 180 * 1024 * 1024)
+                        stream_target_bytes = doc_size
                         total_chunks = max(1, math.ceil(stream_target_bytes / chunk_size))
 
                         try:
@@ -6652,27 +6466,28 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
                         try:
                             with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as temp_vid:
                                 temp_vid_path = temp_vid.name
-                                async for chunk in client.iter_download(
+                                async with client.iter_download(
                                     doc, offset=0, request_size=chunk_size, dc_id=getattr(doc, 'dc_id', None)
-                                ):
-                                    temp_vid.write(chunk)
-                                    bytes_streamed += len(chunk)
-                                    chunk_index += 1
-                                    pct = min(75.0, round((chunk_index / total_chunks) * 75, 1))
-                                    secs_left = max(3, int((total_chunks - chunk_index) * 0.2) + 8)
-                                    active_transcription_jobs[cache_key] = {
-                                        "status": "processing",
-                                        "progress_percent": pct,
-                                        "current_part": chunk_index,
-                                        "total_parts": total_chunks,
-                                        "stage": f"Extracting full audio stream ({chunk_index}/{total_chunks} parts)",
-                                        "has_artifacts": False,
-                                        "estimated_seconds_left": secs_left
-                                    }
-                                    if chunk_index % 5 == 0 or chunk_index == total_chunks:
-                                        update_transcript_status_in_redis(chat_id, msg_id, active_transcription_jobs[cache_key])
-                                    if bytes_streamed >= stream_target_bytes:
-                                        break
+                                ) as download:
+                                    async for chunk in download:
+                                        temp_vid.write(chunk)
+                                        bytes_streamed += len(chunk)
+                                        chunk_index += 1
+                                        pct = min(75.0, round((chunk_index / total_chunks) * 75, 1))
+                                        secs_left = max(3, int((total_chunks - chunk_index) * 0.2) + 8)
+                                        active_transcription_jobs[cache_key] = {
+                                            "status": "processing",
+                                            "progress_percent": pct,
+                                            "current_part": chunk_index,
+                                            "total_parts": total_chunks,
+                                            "stage": f"Extracting full audio stream ({chunk_index}/{total_chunks} parts)",
+                                            "has_artifacts": False,
+                                            "estimated_seconds_left": secs_left
+                                        }
+                                        if chunk_index % 5 == 0 or chunk_index == total_chunks:
+                                            await asyncio.to_thread(update_transcript_status_in_redis, chat_id, msg_id, active_transcription_jobs[cache_key])
+                                        if bytes_streamed >= stream_target_bytes:
+                                            break
 
                             with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as temp_aud:
                                 temp_aud_path = temp_aud.name
@@ -6689,6 +6504,8 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
                                 stderr=asyncio.subprocess.DEVNULL
                             )
                             await conv_proc.communicate()
+                            if conv_proc.returncode != 0:
+                                raise RuntimeError("FFmpeg could not extract the lecture audio")
 
                             if os.path.exists(temp_aud_path):
                                 with open(temp_aud_path, "rb") as af:
@@ -6705,10 +6522,8 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
                         video_mb = bytes_streamed / (1024 * 1024)
                         print(f"[EduStream STT Pipe Complete]: {video_mb:.1f} MB video → {audio_mb:.2f} MB MP3 in memory")
 
-                        # If audio file is larger than Groq's 25MB limit, keep within safe 24MB
                         if len(audio_bytes) > 24 * 1024 * 1024:
-                            print(f"[EduStream Audio Notice] Audio size {audio_mb:.2f}MB exceeds Groq 24MB safe limit, trimming to 24MB")
-                            audio_bytes = audio_bytes[:24 * 1024 * 1024]
+                            raise RuntimeError("Lecture audio exceeds the transcription upload limit")
 
                         if len(audio_bytes) > 2000:
                             active_transcription_jobs[cache_key] = {
@@ -6720,7 +6535,7 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
                                 "has_artifacts": False,
                                 "estimated_seconds_left": 10
                             }
-                            update_transcript_status_in_redis(chat_id, msg_id, active_transcription_jobs[cache_key])
+                            await asyncio.to_thread(update_transcript_status_in_redis, chat_id, msg_id, active_transcription_jobs[cache_key])
 
                             groq_headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
                             groq_files = {
@@ -6732,7 +6547,7 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
                                 "prompt": "Technical Software Engineering lecture on Data Structures, Algorithms, System Design, SOLID principles, programming in C++, Python, Java.",
                                 "temperature": "0.0",
                             }
-                            resp = requests.post(
+                            resp = await asyncio.to_thread(requests.post,
                                 "https://api.groq.com/openai/v1/audio/transcriptions",
                                 headers=groq_headers, files=groq_files, data=groq_data, timeout=120
                             )
@@ -6742,7 +6557,7 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
                                     "file": (f"lecture_{msg_id}.mp3", io.BytesIO(audio_bytes), "audio/mpeg"),
                                 }
                                 groq_data["model"] = "whisper-large-v3-turbo"
-                                resp = requests.post(
+                                resp = await asyncio.to_thread(requests.post,
                                     "https://api.groq.com/openai/v1/audio/transcriptions",
                                     headers=groq_headers, files=groq_files, data=groq_data, timeout=120
                                 )
@@ -6806,9 +6621,9 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
                 "has_artifacts": False,
                 "estimated_seconds_left": 4
             }
-            update_transcript_status_in_redis(chat_id, msg_id, active_transcription_jobs[cache_key])
+            await asyncio.to_thread(update_transcript_status_in_redis, chat_id, msg_id, active_transcription_jobs[cache_key])
 
-            artifacts = generate_all_ai_artifacts_from_transcript(real_stt_transcript, clean_title)
+            artifacts = await asyncio.to_thread(generate_all_ai_artifacts_from_transcript, real_stt_transcript, clean_title)
 
             response_data = {
                 "chat_id": chat_id,
@@ -6831,17 +6646,7 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
             if stt_error_msg:
                 response_data["stt_notice"] = stt_error_msg
 
-            # 1. SAVE TO MULTI-KEY PERSISTENT DISK & RAM CACHE
-            cache = load_ai_cache()
-            cache[cache_key] = response_data
-            cache[f"tg-{chat_id}-{msg_id}"] = response_data
-            cache[str(msg_id)] = response_data
-            cache[clean_title] = response_data
-            cache[clean_title.lower()] = response_data
-            save_ai_cache(cache)
-
-            # 2. SYNC TO SUPABASE CLOUD DATABASE
-            sync_artifacts_to_supabase(response_data)
+            await asyncio.to_thread(sync_artifacts_to_supabase, response_data)
 
             active_transcription_jobs[cache_key] = {
                 "status": "completed",
@@ -6850,9 +6655,10 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
                 "total_parts": 30,
                 "stage": "Completed",
                 "has_artifacts": True,
-                "estimated_seconds_left": 0
+                "estimated_seconds_left": 0,
+                "artifacts": response_data,
             }
-            update_transcript_status_in_redis(chat_id, msg_id, active_transcription_jobs[cache_key])
+            await asyncio.to_thread(update_transcript_status_in_redis, chat_id, msg_id, active_transcription_jobs[cache_key])
             print(f"[EduStream Background Job Done] Persisted complete artifacts for {cache_key} in RAM, Disk & Supabase")
             return response_data
         else:
@@ -6866,7 +6672,7 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
                 "has_artifacts": False,
                 "estimated_seconds_left": 0
             }
-            update_transcript_status_in_redis(chat_id, msg_id, active_transcription_jobs[cache_key])
+            await asyncio.to_thread(update_transcript_status_in_redis, chat_id, msg_id, active_transcription_jobs[cache_key])
     except Exception as job_err:
         print(f"[EduStream Background Task Exception]: {job_err}")
         active_transcription_jobs[cache_key] = {
@@ -6874,11 +6680,12 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
             "progress_percent": 0.0,
             "current_part": 0,
             "total_parts": 30,
-            "stage": f"Error: {job_err}",
+            "stage": "Study notes generation failed. Please retry.",
+            "transcript": real_stt_transcript,
             "has_artifacts": False,
             "estimated_seconds_left": 0
         }
-        update_transcript_status_in_redis(chat_id, msg_id, active_transcription_jobs[cache_key])
+        await asyncio.to_thread(update_transcript_status_in_redis, chat_id, msg_id, active_transcription_jobs[cache_key])
     finally:
         active_background_tasks.pop(cache_key, None)
 
@@ -6887,75 +6694,60 @@ async def process_lecture_pipeline_task(chat_id: str, msg_id: int, clean_title: 
 # WHISPER STT TRANSCRIPTION API
 # -------------------------------------------------------------------
 
-@app.get("/api/transcript/{chat_id}/{msg_id}")
-async def get_video_transcript_route(chat_id: str, msg_id: int, title: Optional[str] = None, duration: Optional[int] = 15, force: Optional[bool] = False):
-    """
-    Returns AI-generated Whisper STT lecture transcript + auto-generated Notes, MCQs, Coding Problem & Visual Simulation.
-    Stores all artifacts in cache & Supabase to preserve tokens and enable instant loads for all users.
-    """
-    clean_title = (title or f"Lecture Post #{msg_id}").replace(".mp4", "").replace(".mkv", "").replace("_", " ").strip()
+async def lecture_artifact_state(chat_id, msg_id, title, duration, retry=False, force=False):
+    if msg_id < 1 or str(MOCK_CHANNEL_ID_MAP.get(chat_id, chat_id)) not in {str(cid) for cid in ALLOWED_STREAM_CHANNELS | set(CHANNEL_IDS.values())}:
+        raise HTTPException(404, "Lecture not found")
     cache_key = f"{chat_id}_{msg_id}"
-    dur_mins = max(3, duration or 15)
+    task = active_background_tasks.get(cache_key)
+    previous = active_transcription_jobs.get(cache_key, {})
+    if task and not task.done():
+        return previous
+    if previous.get("artifacts") and not force:
+        return previous["artifacts"]
+    if previous.get("status") == "error" and not retry:
+        return previous
 
-    # 0. CHECK PERSISTENT CACHE & SUPABASE FIRST (Zero token consumption)
+    clean_title = (title or f"Lecture Post #{msg_id}").removesuffix(".mp4").removesuffix(".mkv").replace("_", " ").strip()[:240]
+    cached = await asyncio.to_thread(load_lecture_artifacts, chat_id, msg_id, clean_title)
+    # Another request can start the job while persistent storage is being read.
+    task = active_background_tasks.get(cache_key)
+    if task and not task.done():
+        return active_transcription_jobs[cache_key]
+    previous = active_transcription_jobs.get(cache_key, {})
+    if previous.get("artifacts") and not force:
+        return previous["artifacts"]
+    if previous.get("status") == "error" and not retry:
+        return previous
+    if has_study_notes(cached) and not force:
+        return {**cached, "status": "completed", "progress_percent": 100, "has_artifacts": True}
+    transcript = None if force else previous.get("transcript") or (cached or {}).get("transcript")
+    job = {"status": "processing", "stage": "Preparing lecture materials", "progress_percent": 0}
+    active_transcription_jobs[cache_key] = job
+    active_background_tasks[cache_key] = asyncio.create_task(
+        process_lecture_pipeline_task(chat_id, msg_id, clean_title, max(3, duration or 15), transcript)
+    )
+    return job
+
+
+def load_lecture_artifacts(chat_id, msg_id, title):
     cache = load_ai_cache()
-    cached_obj = cache.get(cache_key) or cache.get(f"tg-{chat_id}-{msg_id}") or cache.get(str(msg_id)) or cache.get(clean_title) or cache.get(clean_title.lower())
-    
-    if not cached_obj and not force:
-        cached_obj = fetch_artifacts_from_supabase(chat_id, msg_id, clean_title)
-        if cached_obj:
-            cache[cache_key] = cached_obj
-            cache[f"tg-{chat_id}-{msg_id}"] = cached_obj
-            cache[clean_title] = cached_obj
-            save_ai_cache(cache)
-
-    if not force and cached_obj and cached_obj.get("transcript") and len(cached_obj.get("transcript", "").strip()) > 120:
-        print(f"[AI Cache Hit] Returning stored complete transcript & artifacts for {cache_key} (0 tokens used)")
-        return cached_obj
-    if not force and cache_key in cache and cache[cache_key].get("transcript"):
-        print(f"[AI Cache Hit] Returning stored transcript & artifacts for {cache_key} (0 tokens used)")
-        return cache[cache_key]
-
-    # If force or not currently running in background, trigger background task
-    if force or cache_key not in active_background_tasks or active_background_tasks[cache_key].done():
-        if force:
-            cache.pop(cache_key, None)
-            cache.pop(f"tg-{chat_id}-{msg_id}", None)
-            cache.pop(clean_title, None)
-            save_ai_cache(cache)
-        print(f"[EduStream Background Start] Triggering background pipeline for {cache_key}...")
-        active_background_tasks[cache_key] = asyncio.create_task(
-            process_lecture_pipeline_task(chat_id, msg_id, clean_title, dur_mins)
-        )
-
-    # If STT transcript is not yet ready, return immediate processing status with live progress
-    job_info = active_transcription_jobs.get(cache_key, {
-        "progress_percent": 5.0,
-        "current_part": 1,
-        "total_parts": 30,
-        "stage": "Initializing audio extraction pipe",
-        "estimated_seconds_left": 40
-    })
-
-    return {
-        "chat_id": chat_id,
-        "msg_id": msg_id,
-        "title": clean_title,
-        "transcript": None,
-        "status": "processing",
-        "progress_percent": job_info.get("progress_percent", 5.0),
-        "current_part": job_info.get("current_part", 1),
-        "total_parts": job_info.get("total_parts", 30),
-        "stage": job_info.get("stage", "Extracting audio stream"),
-        "estimated_seconds_left": job_info.get("estimated_seconds_left", 40),
-        "message": "EduStream AI Speech Engine is extracting and transcribing lecture audio in background. Synthesis of study notes, MCQs, and coding challenges in progress...",
-        "notes": None,
-        "mcqs": [],
-        "coding_problem": None,
-        "simulation_steps": []
-    }
+    cached = cache.get(f"{chat_id}_{msg_id}") or cache.get(f"tg-{chat_id}-{msg_id}")
+    stored = fetch_artifacts_from_supabase(chat_id, msg_id, title)
+    return stored if has_study_notes(stored) else cached or stored
 
 
+@app.get("/api/artifacts/{chat_id}/{msg_id}")
+@app.get("/api/transcript/{chat_id}/{msg_id}")
+async def get_video_transcript_route(chat_id: str, msg_id: int, title: Optional[str] = None, duration: Optional[int] = 15):
+    return await lecture_artifact_state(chat_id, msg_id, title, duration)
+
+
+@app.post("/api/transcript/{chat_id}/{msg_id}/retry")
+async def retry_video_transcript(request: Request, chat_id: str, msg_id: int, title: Optional[str] = None,
+                                 duration: Optional[int] = 15, force: bool = False):
+    if force and request.state.user.get("app_metadata", {}).get("role") != "admin":
+        raise HTTPException(403, "Administrator access required")
+    return await lecture_artifact_state(chat_id, msg_id, title, duration, retry=True, force=force)
 
 
 # -------------------------------------------------------------------

@@ -60,6 +60,58 @@ class AppSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post('/api/billing/admin/adjust', json={})).status_code, 401)
         self.assertEqual((await self.client.post('/api/billing/admin/adjust', json={}, headers={'Authorization': 'Bearer student'})).status_code, 403)
 
+    async def test_lecture_notes_retry_reuses_transcript_and_replaces_legacy_placeholder(self):
+        student = {'Authorization': 'Bearer student'}
+        path = '/api/transcript/ch-sd-02/6006'
+        key = 'ch-sd-02_6006'
+        transcript = 'A factory method lets subclasses decide which product to create. ' * 4
+        notes = '# Factory Method\n\n' + transcript
+        legacy = {'transcript': transcript, 'notes': '# Factory Method\n\nStudy notes based on lecture transcript.'}
+        main = self.main
+        self.assertEqual((await self.client.get(path)).status_code, 401)
+        self.assertEqual((await self.client.post(path + '/retry?force=true', headers=student)).status_code, 403)
+        self.addCleanup(main.active_transcription_jobs.pop, key, None)
+        with patch.object(main, 'load_lecture_artifacts', return_value=legacy), patch.object(
+            main, 'generate_all_ai_artifacts_from_transcript', side_effect=[RuntimeError('provider busy'), {'notes': notes}]
+        ) as generate, patch.object(main, 'sync_artifacts_to_supabase') as save:
+            response = await self.client.get(path, headers=student)
+            self.assertEqual(response.json()['status'], 'processing')
+            if task := main.active_background_tasks.get(key):
+                await task
+            failed = await self.client.get(path, headers=student)
+            self.assertEqual(failed.json()['status'], 'error')
+            self.assertEqual(generate.call_count, 1)
+            save.assert_not_called()
+            await self.client.post(path + '/retry', headers=student)
+            if task := main.active_background_tasks.get(key):
+                await task
+            completed = await self.client.get('/api/artifacts/ch-sd-02/6006', headers=student)
+            self.assertEqual(completed.json()['status'], 'completed')
+            self.assertEqual(completed.json()['notes'], notes)
+            self.assertEqual(generate.call_args.args[0], transcript)
+            save.assert_called_once()
+
+    async def test_signed_origin_serves_full_and_seek_ranges_with_private_headers(self):
+        channel, message = -1004329144420, 999999
+        payload = bytes(range(32))
+        path = f'/stream/{channel}/{message}'
+        video = Path(self.temp.name) / f'video_{channel}_{message}.mp4'
+        video.write_bytes(payload)
+        self.addCleanup(video.unlink, missing_ok=True)
+        with patch.dict(os.environ, {'MEDIA_SIGNING_KEY': 'test-signing-key-for-video-fixtures'}):
+            ticket = await self.client.post('/api/media/ticket', json={'path': path},
+                                            headers={'Authorization': 'Bearer student'})
+            params = {key: ticket.json()[key] for key in ('signature', 'expires')}
+            full = await self.client.get(path, params=params)
+            self.assertEqual((full.status_code, full.content), (200, payload))
+            for header, data in [('bytes=3-', payload[3:]), ('bytes=-5', payload[-5:]), ('bytes=4-9', payload[4:10])]:
+                ranged = await self.client.get(path, params=params, headers={'Range': header})
+                self.assertEqual((ranged.status_code, ranged.content), (206, data))
+                self.assertEqual(ranged.headers['Cache-Control'], 'private, no-store')
+            invalid = await self.client.get(path, params=params, headers={'Range': 'bytes=32-'})
+            self.assertEqual(invalid.status_code, 416)
+            self.assertEqual(invalid.headers['Content-Range'], 'bytes */32')
+
     async def test_admin_bounty_review_credits_once_and_ignores_client_identity(self):
         import asyncio
         import sqlite3

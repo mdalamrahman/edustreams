@@ -9,7 +9,7 @@ import { recordRealActivity, markProblemSolved } from './analytics';
 import { fetchCatalog, TELEGRAM_BACKEND_URL } from './telegram';
 import { requestMistralQuiz } from './mistral';
 import { handleVideoViewBilling, canAffordAction, deductCredits, syncWalletWithDatabase, PRICING_CONFIG } from './billing';
-import { getRealtimeTranscriptStatus } from './redis';
+import { useLocation } from 'react-router-dom';
 
 const sanitizeCaption = (cap?: string) => {
   if (!cap) return '';
@@ -67,6 +67,7 @@ export interface AppContextValue {
 
   // Video Artifacts & Quizzes
   videoArtifacts: any;
+  retryVideoArtifacts: (force?: boolean) => void;
   setVideoArtifacts: React.Dispatch<React.SetStateAction<any>>;
   activeVideoQuiz: QuizQuestion[];
   setActiveVideoQuiz: (q: QuizQuestion[]) => void;
@@ -391,6 +392,7 @@ export function AppContextProvider({ children }: { children: ReactNode }) {
               channel_id: channelId,
               telegram_file_id: v.file_id || '',
               telegram_message_id: v.msg_id,
+              telegram_chat_id: typeof chData.chat_id === 'number' ? chData.chat_id : undefined,
               sender_username: '@SDETubeBot',
               title: (v.file_name || `Lecture ${v.msg_id}`).replace(/\.(mp4|mkv|webm|avi|mov|flv)$/i, ''),
               telegram_caption: sanitizeCaption(v.caption) || `📌 [SDETube Lecture #${v.msg_id} | Size: ${v.size_mb} MB]\nFile: ${v.file_name}`,
@@ -434,113 +436,86 @@ export function AppContextProvider({ children }: { children: ReactNode }) {
     }
   }, [selectedVideo, selectedChannelId]);
 
-  // Video artifacts polling
+  const { pathname } = useLocation();
+  const isLesson = pathname.startsWith('/lesson/');
+  const [artifactAttempt, setArtifactAttempt] = useState(0);
+  const artifactRequest = React.useRef<{ id: string; force: boolean } | null>(null);
+  const retryVideoArtifacts = (force = false) => {
+    artifactRequest.current = { id: selectedVideo.id, force };
+    setArtifactAttempt(attempt => attempt + 1);
+  };
+
   useEffect(() => {
-    if (!selectedVideo) return;
+    setVideoArtifacts(null);
+    setActiveVideoQuiz(isRecruiterPreview ? [] : (selectedVideo.quiz_json || []));
+    setQuizLoading(false);
+    const msgId = selectedVideo.telegram_message_id;
+    if (!isLesson || !msgId || isRecruiterPreview) return;
 
-    let isMounted = true;
-    let pollTimer: any = null;
+    const pending = artifactRequest.current;
+    artifactRequest.current = null;
+    const retry = pending?.id === selectedVideo.id;
+    const title = selectedVideo.title.replace(/\.(mp4|mkv|webm|avi|mov)$/i, '');
+    const query = new URLSearchParams({
+      title,
+      duration: String(Math.max(5, Math.round((selectedVideo.duration_seconds || 900) / 60))),
+    });
+    const endpoint = `${TELEGRAM_BACKEND_URL}/api/transcript/${encodeURIComponent(selectedVideo.channel_id)}/${msgId}`;
+    const controller = new AbortController();
+    let pollTimer: ReturnType<typeof setTimeout>;
+    let failures = 0;
+    const stopPollingAt = Date.now() + 10 * 60_000;
+    setQuizLoading(true);
+    setVideoArtifacts({ status: 'processing' });
 
-    const cleanTitle = (selectedVideo.title || 'Lecture').replace(/\.(mp4|mkv|webm|avi|mov)$/i, '');
-    const durationMins = Math.max(5, Math.round((selectedVideo.duration_seconds || 900) / 60));
-    const channelId = selectedVideo.channel_id || 'ch-sd-02';
-    const msgId = selectedVideo.telegram_message_id || 6004;
-    const localKey = `edustream_artifacts_${channelId}_${msgId}`;
-
-    let hasLocalComplete = false;
-    try {
-      const cachedRaw = localStorage.getItem(localKey);
-      if (cachedRaw) {
-        const cached = JSON.parse(cachedRaw);
-        if (cached && cached.transcript && cached.notes) {
-          hasLocalComplete = true;
-          setVideoArtifacts(cached);
-          selectedVideo.transcript = cached.transcript;
-          if (cached.mcqs && cached.mcqs.length > 0) {
-            setActiveVideoQuiz(cached.mcqs);
-            selectedVideo.quiz_json = cached.mcqs;
-            setQuizLoading(false);
-          }
-        }
-      }
-    } catch (e) {
-      console.warn('[SDETube Local Cache Notice]:', e);
-    }
-
-    if (!hasLocalComplete) {
-      setQuizLoading(true);
-      setActiveVideoQuiz([]);
-      setVideoArtifacts(null);
-    }
-
-    let pollAttempts = 0;
-    const maxPollAttempts = 80;
-
-    const pollStatus = async () => {
-      if (pollAttempts >= maxPollAttempts || !isMounted) return;
-      pollAttempts += 1;
-
+    const poll = async (startRetry = false) => {
       try {
-        const redisStatus = await getRealtimeTranscriptStatus(`${channelId}_${msgId}`, channelId, msgId, cleanTitle);
-        if (redisStatus && isMounted) {
-          if (redisStatus.status === 'completed' || redisStatus.hasArtifacts || redisStatus.progressPercent >= 100) {
-            fetchArtifacts();
-          } else {
-            setVideoArtifacts((prev: any) => {
-              if (prev && prev.notes && prev.transcript) return prev;
-              return {
-                ...(prev || {}),
-                status: redisStatus.status,
-                progress_percent: redisStatus.progressPercent,
-                stage: redisStatus.stage,
-                current_part: redisStatus.currentPart,
-                total_parts: redisStatus.totalParts,
-                estimated_seconds_left: redisStatus.estimatedSecondsLeft
-              };
-            });
-            if (isMounted && pollAttempts < maxPollAttempts) {
-              pollTimer = setTimeout(pollStatus, 2500);
-            }
-          }
+        const url = startRetry ? `${endpoint}/retry?${query}&force=${Boolean(pending?.force)}` : `${endpoint}?${query}`;
+        const response = await fetch(url, {
+          method: startRetry ? 'POST' : 'GET',
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
+        });
+        if (controller.signal.aborted) return;
+        if (response.status === 401) {
+          setVideoArtifacts({ status: 'sign-in', stage: 'Sign in to load lecture materials.' });
+          setQuizLoading(false);
+          return;
+        }
+        if (!response.ok) throw new Error(`Lecture materials HTTP ${response.status}`);
+        const data = await response.json();
+        if (controller.signal.aborted) return;
+        setVideoArtifacts(data);
+        failures = 0;
+        if (data.status === 'completed' && data.notes) {
+          if (data.mcqs?.length) setActiveVideoQuiz(data.mcqs);
+          setQuizLoading(false);
+          return;
+        }
+        if (data.status === 'error') {
+          setQuizLoading(false);
+          return;
         }
       } catch {
-        if (isMounted && pollAttempts < maxPollAttempts) {
-          pollTimer = setTimeout(pollStatus, 3000);
-        }
-      }
-    };
-
-    const fetchArtifacts = async () => {
-      try {
-        const res = await fetch(`${TELEGRAM_BACKEND_URL}/api/artifacts/${channelId}/${msgId}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        if (data && isMounted) {
-          setVideoArtifacts(data);
-          try {
-            localStorage.setItem(localKey, JSON.stringify(data));
-          } catch {}
-          if (data.mcqs && data.mcqs.length > 0) {
-            setActiveVideoQuiz(data.mcqs);
-            selectedVideo.quiz_json = data.mcqs;
-          }
-          if (data.transcript) {
-            selectedVideo.transcript = data.transcript;
-          }
+        if (controller.signal.aborted) return;
+        if (startRetry || ++failures >= 3) {
+          setVideoArtifacts({ status: 'error', stage: 'Could not load lecture materials. Please retry.' });
           setQuizLoading(false);
+          return;
         }
-      } catch (err) {
-        console.warn('[SDETube Artifact Fetch]:', err);
       }
+      if (Date.now() >= stopPollingAt) {
+        setVideoArtifacts({ status: 'error', stage: 'Lecture materials are taking longer than expected. Check again.' });
+        setQuizLoading(false);
+        return;
+      }
+      pollTimer = setTimeout(() => void poll(), 4_000);
     };
-
-    pollStatus();
-
+    void poll(retry);
     return () => {
-      isMounted = false;
-      if (pollTimer) clearTimeout(pollTimer);
+      controller.abort();
+      clearTimeout(pollTimer);
     };
-  }, [selectedVideo]);
+  }, [isLesson, isRecruiterPreview, selectedVideo, user?.id, artifactAttempt]);
 
   // Quiz generation
   const handleAttemptMoreQuestions = async () => {
@@ -567,7 +542,7 @@ export function AppContextProvider({ children }: { children: ReactNode }) {
       const chObj = MOCK_CHANNELS.find((c) => c.id === selectedVideo.channel_id);
       const newQuestions = await requestMistralQuiz(
         `${selectedVideo.title} (Batch #${Math.floor(Math.random() * 1000)})`,
-        selectedVideo.transcript,
+        videoArtifacts?.transcript || selectedVideo.transcript,
         chObj?.name || 'DSA'
       );
       if (newQuestions && newQuestions.length > 0) {
@@ -633,6 +608,7 @@ export function AppContextProvider({ children }: { children: ReactNode }) {
     channelCounts,
 
     videoArtifacts,
+    retryVideoArtifacts,
     setVideoArtifacts,
     activeVideoQuiz,
     setActiveVideoQuiz,

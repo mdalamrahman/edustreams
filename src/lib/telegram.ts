@@ -122,8 +122,8 @@ export class VideoPlaybackError extends Error {
   }
 }
 
-export async function getAuthorizedStreamUrl(channelId: string, messageId: number): Promise<string> {
-  const chatId = CHANNEL_CHAT_ID_MAP[channelId] || channelId;
+export async function getAuthorizedStreamUrl(channelId: string, messageId: number, catalogChatId?: number): Promise<string> {
+  const chatId = catalogChatId ?? (CHANNEL_CHAT_ID_MAP[channelId] || channelId);
   const path = `/stream/${chatId}/${messageId}`;
   const response = await fetch(`${repositoryConfig.backendUrl}/api/media/ticket`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path }),
@@ -131,5 +131,7 @@ export async function getAuthorizedStreamUrl(channelId: string, messageId: numbe
   });
   if (!response.ok) throw new VideoPlaybackError(response.status);
   const ticket = await response.json();
-  return `${repositoryConfig.backendUrl}${path}?expires=${ticket.expires}&signature=${encodeURIComponent(ticket.signature)}`;
+  const isPages = window.location.hostname.endsWith('.pages.dev') || import.meta.env?.VITE_VIDEO_EDGE === 'true';
+  const streamUrl = isPages ? `/api/video/${chatId}/${messageId}` : `${repositoryConfig.backendUrl}${path}`;
+  return `${streamUrl}?expires=${ticket.expires}&signature=${encodeURIComponent(ticket.signature)}`;
 }
