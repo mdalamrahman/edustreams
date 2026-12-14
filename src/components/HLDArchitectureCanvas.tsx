@@ -1,3 +1,7 @@
+import { InfrastructureModel } from './InfrastructureModel';
+import { TrafficPanel } from './TrafficPanel';
+import { useHldRun } from '../lib/useHldRun';
+import { scenarios, type Unit, type Link } from '../lib/hldSimulation';
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { 
   MonitorSmartphone,
@@ -86,6 +90,7 @@ import { InsufficientCreditsModal } from './InsufficientCreditsModal';
 import { WalletTopupModal } from './WalletTopupModal';
 
 export interface HLDNode {
+  simulation?: Unit['simulation'];
   id: string;
   type: string;
   label: string;
@@ -104,6 +109,7 @@ export interface HLDNode {
 }
 
 export interface HLDConnection {
+  simulation?: Link['simulation'];
   id: string;
   fromNodeId: string;
   toNodeId: string;
@@ -395,6 +401,14 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
 
   const [nodes, setNodes] = useState<HLDNode[]>(() => initialStarterNodes);
   const [connections, setConnections] = useState<HLDConnection[]>([]);
+  const run = useHldRun({nodes, connections});
+  const [lab, setLab] = useState(false);
+  const [inspectTick, setInspectTick] = useState(0);
+  const [inspection, setInspection] = useState('');
+  const [yaw, setYaw] = useState(24);
+  const [tilt, setTilt] = useState(36);
+  const [fitRequest, setFitRequest] = useState(0);
+  const studioRef = useRef<HTMLDivElement>(null);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [isConfirmRevealOpen, setIsConfirmRevealOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -412,7 +426,10 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
   const dragStartPosRef = useRef<{ x: number; y: number } | null>(null);
 
   // Arrow Connection in Progress
-  const [connectingStart, setConnectingStart] = useState<{ nodeId: string; port: 'top' | 'right' | 'bottom' | 'left' } | null>(null);
+  const [connectingStart, setConnectingStart] = useState<{ nodeId: string; port: HLDConnection['fromPort']; automatic: boolean } | null>(null);
+  useEffect(() => {
+    if (connectingStart && (run.running || !nodes.some(n=>n.id===connectingStart.nodeId))) setConnectingStart(null);
+  }, [nodes, connectingStart, run.running]);
   const [mouseCanvasPos, setMouseCanvasPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
 
   // Canvas Viewport (Zoom & Pan)
@@ -422,7 +439,7 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
   const [panStart, setPanStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
 
   // UI Modes & Tools
-  const [activeTool, setActiveTool] = useState<'select' | 'connect' | 'pan'>('select');
+  const [activeTool, setActiveTool] = useState<'select' | 'connect'>('select');
   const [connLabelInput, setConnLabelInput] = useState<string>('HTTP / REST');
   const [connStyleInput, setConnStyleInput] = useState<'solid' | 'dashed'>('solid');
   const [connColorInput, setConnColorInput] = useState<string>('#38bdf8');
@@ -551,25 +568,77 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
 
   const canvasRef = useRef<HTMLDivElement>(null);
 
+  // Project the shared ground plane through the same orthographic camera as the meshes.
+  const radians = yaw * Math.PI / 180;
+  const cos = Math.cos(radians), sin = Math.sin(radians);
+  const depth = Math.sin(tilt * Math.PI / 180);
+  const viewNodes = useMemo(() => is3D ? nodes.map(n => {
+    const x = n.x + n.width/2, z = n.y + n.height/2;
+    return { ...n, height: 144, x: (x*cos-z*sin)*1.38-n.width/2, y: (x*sin+z*cos)*depth*1.38-72 };
+  }) : nodes, [nodes, is3D, cos, sin, depth]);
+  const unproject = (x:number,y:number) => is3D ?
+    { x: (x*cos+y*sin/depth)/1.38, y: (-x*sin+y*cos/depth)/1.38 } : {x,y};
+  useEffect(() => {
+    const sync = () => setIsFullscreen(document.fullscreenElement === studioRef.current);
+    document.addEventListener('fullscreenchange',sync);
+    return () => document.removeEventListener('fullscreenchange',sync);
+  }, []);
+  const toggleFullscreen = () => {
+    if (document.fullscreenElement === studioRef.current) { void document.exitFullscreen(); return; }
+    if (!isFullscreen && studioRef.current?.requestFullscreen) {
+      studioRef.current.requestFullscreen().catch(()=>setIsFullscreen(true));
+    } else setIsFullscreen(!isFullscreen);
+  };
+  const loadScenario = (index:number) => {
+    const types=scenarios[index][1].split(' ');
+    const catalog=COMPONENT_CATALOG.flatMap<typeof COMPONENT_CATALOG[number]["items"][number]>(s=>s.items);
+    const next:HLDNode[]=types.map((type,i)=>{
+      const item=catalog.find(n=>n.type===type)!;
+      const fork=index===7 && (i===2 || i===3);
+      const slot=index===7 && i>=3 ? i-1 : i;
+      const label=index===0 && i===6?'Recipient':fork?'Service '+(i===2?'A':'B'):item.label;
+      return {...item,id:'demo-'+i,label,width:175,height:76,
+        x:50+ (slot<4?slot:7-slot)*300,y:200+(slot>=4?320:0)+(fork?(i===2?-140:140):0),
+        simulation: i===3 && fork ? {region:'Secondary'} : undefined};
+    });
+    const links:HLDConnection[]=[];
+    const connect=(a:number,b:number)=>{
+      const left=next[b].x<next[a].x, vertical=next[b].x===next[a].x;
+      const kind=next[b].type;
+      const preset=CONNECTION_PRESETS[kind==='kafka'||kind==='queue'?3:kind==='worker'?4:kind==='websocket'?2:kind==='database'?5:kind==='cache'?6:0];
+      links.push({id:'demo-link-'+a+'-'+b,fromNodeId:next[a].id,toNodeId:next[b].id,
+        fromPort:vertical?'bottom':left?'left':'right',toPort:vertical?'top':left?'right':'left',
+        label:preset.label,style:preset.style,color:preset.color});
+    };
+    for(let i=1;i<next.length;i++) {
+      if(index===7 && i===3) connect(1,3);
+      else {connect(i-1,i); if(index===7 && i===4) connect(2,4);}
+    }
+    run.reset();
+    run.setLoad({...run.load,source:next[0].id,failure:'',method:[0,3,4,6].includes(index)?'POST':'GET'});
+    setSelectedNodeId(null);setSelectedConnId(null);setConnectingStart(null);setInspection('');
+    setNodes(next);setConnections(links);pushHistorySnapshot(next,links);setFitRequest(v=>v+1);
+  };
+
   // Auto-fit all nodes within the canvas viewport
   const handleFitToScreen = useCallback(() => {
-    if (nodes.length === 0 || !canvasRef.current) {
+    if (viewNodes.length === 0 || !canvasRef.current) {
       setPan({ x: 0, y: 0 });
       setZoom(1.0);
       return;
     }
     const rect = canvasRef.current.getBoundingClientRect();
-    const minX = Math.min(...nodes.map(n => n.x));
-    const maxX = Math.max(...nodes.map(n => n.x + n.width));
-    const minY = Math.min(...nodes.map(n => n.y));
-    const maxY = Math.max(...nodes.map(n => n.y + n.height));
+    const minX = Math.min(...viewNodes.map(n => n.x));
+    const maxX = Math.max(...viewNodes.map(n => n.x + n.width));
+    const minY = Math.min(...viewNodes.map(n => n.y));
+    const maxY = Math.max(...viewNodes.map(n => n.y + n.height));
 
     const contentW = Math.max(200, maxX - minX + 140);
     const contentH = Math.max(200, maxY - minY + 140);
 
     const scaleX = (rect.width - 60) / contentW;
-    const scaleY = (rect.height - 60) / contentH;
-    const newZoom = Math.min(1.15, Math.max(0.45, Math.min(scaleX, scaleY)));
+    const scaleY = (rect.height - 110) / contentH;
+    const newZoom = Math.min(1.15, Math.max(0.22, Math.min(scaleX, scaleY)));
 
     const centerX = (minX + maxX) / 2;
     const centerY = (minY + maxY) / 2;
@@ -577,17 +646,17 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
     setZoom(newZoom);
     setPan({
       x: rect.width / 2 - centerX * newZoom,
-      y: rect.height / 2 - centerY * newZoom
+      y: rect.height / 2 - 12 - centerY * newZoom
     });
-  }, [nodes]);
+  }, [viewNodes]);
 
   // Initial fit on mount
   useEffect(() => {
     const timer = setTimeout(() => {
       handleFitToScreen();
-    }, 100);
+    }, 20);
     return () => clearTimeout(timer);
-  }, []);
+  }, [fitRequest, lab, isFullscreen, isSidebarOpen, is3D, yaw, tilt, studioMode]);
 
   // Non-passive Wheel Listener for Smooth Panning & Zooming without console errors
   useEffect(() => {
@@ -597,7 +666,7 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
     const handleWheelNative = (e: WheelEvent) => {
       e.preventDefault();
       if (e.ctrlKey || e.metaKey) {
-        setZoom(z => Math.min(2.5, Math.max(0.35, z - e.deltaY * 0.002)));
+        setZoom(z => Math.min(2.5, Math.max(0.22, z - e.deltaY * 0.002)));
       } else {
         setPan(p => ({
           x: p.x - e.deltaX,
@@ -608,7 +677,7 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
 
     el.addEventListener('wheel', handleWheelNative, { passive: false });
     return () => el.removeEventListener('wheel', handleWheelNative);
-  }, []);
+  }, [studioMode]);
 
   // Get Port Absolute Coordinates for a node
   const getPortPos = useCallback((node: HLDNode, port: 'top' | 'right' | 'bottom' | 'left') => {
@@ -651,18 +720,24 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const targetTag = (e.target as HTMLElement)?.tagName?.toLowerCase();
-      if (targetTag === 'input' || targetTag === 'textarea') return;
+      if (targetTag === 'input' || targetTag === 'textarea' || targetTag === 'select') return;
 
       if (e.key === 'Escape') {
-        if (contextMenu) {
+        if (connectingStart || activeTool === 'connect') {
+          setConnectingStart(null);
+          setActiveTool('select');
+        } else if (contextMenu) {
           setContextMenu(null);
         } else if (isConfirmRevealOpen) {
           setIsConfirmRevealOpen(false);
         } else if (editingNode) {
           setEditingNode(null);
         } else if (isFullscreen) {
+          if (document.fullscreenElement === studioRef.current) void document.exitFullscreen();
           setIsFullscreen(false);
         }
+      } else if (run.running) {
+        return;
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) {
@@ -687,16 +762,16 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [contextMenu, isConfirmRevealOpen, editingNode, isFullscreen, selectedNodeId, selectedConnId, handleUndo, handleRedo, handleDuplicateNode, handleDeleteSelected]);
+  }, [run.running, connectingStart, activeTool, contextMenu, isConfirmRevealOpen, editingNode, isFullscreen, selectedNodeId, selectedConnId, handleUndo, handleRedo, handleDuplicateNode, handleDeleteSelected]);
 
   // Export Canvas directly to high-res PNG image
   const handleExportPng = useCallback(() => {
-    if (nodes.length === 0) return;
+    if (viewNodes.length === 0) return;
 
-    const minX = Math.min(...nodes.map(n => n.x));
-    const maxX = Math.max(...nodes.map(n => n.x + n.width));
-    const minY = Math.min(...nodes.map(n => n.y));
-    const maxY = Math.max(...nodes.map(n => n.y + n.height));
+    const minX = Math.min(...viewNodes.map(n => n.x));
+    const maxX = Math.max(...viewNodes.map(n => n.x + n.width));
+    const minY = Math.min(...viewNodes.map(n => n.y));
+    const maxY = Math.max(...viewNodes.map(n => n.y + n.height));
 
     const padding = 60;
     const rawW = Math.max(700, maxX - minX + padding * 2);
@@ -755,8 +830,8 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
 
     // Draw Connections
     connections.forEach((conn) => {
-      const fromNode = nodes.find(n => n.id === conn.fromNodeId);
-      const toNode = nodes.find(n => n.id === conn.toNodeId);
+      const fromNode = viewNodes.find(n => n.id === conn.fromNodeId);
+      const toNode = viewNodes.find(n => n.id === conn.toNodeId);
       if (!fromNode || !toNode) return;
 
       const p1 = getPortPos(fromNode, conn.fromPort);
@@ -800,7 +875,7 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
       // Label badge
       if (conn.label) {
         const midX = (x1 + x2) / 2;
-        const midY = (y1 + y2) / 2;
+        const midY = (y1 + y2) / 2 - 16;
         ctx.font = 'bold 9px monospace';
         const tw = ctx.measureText(conn.label).width;
         drawRoundRectPath(midX - tw / 2 - 6, midY - 9, tw + 12, 18, 5);
@@ -818,7 +893,7 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
     });
 
     // Draw Nodes
-    nodes.forEach((node) => {
+    viewNodes.forEach((node) => {
       const nx = node.x + offsetX;
       const ny = node.y + offsetY;
       const nw = node.width;
@@ -826,7 +901,8 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
 
       const model = is3D && models[node.type];
       if (model) {
-        ctx.drawImage(model, nx + nw / 2 - 30, ny - 6, 60, 60);
+        const live = canvasRef.current?.querySelector<HTMLCanvasElement>('[data-node-id="' + CSS.escape(node.id) + '"] canvas[data-view]');
+        ctx.drawImage(live || model, nx + nw / 2 - 66, ny - 8, 132, 132);
         drawRoundRectPath(nx, ny + nh - 23, nw, 23, 7);
         ctx.fillStyle = '#152439';
         ctx.fill();
@@ -875,7 +951,7 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
     link.download = `${(problem?.title || 'architecture-design').toLowerCase().replace(/[^a-z0-9]/g, '-')}.png`;
     link.href = canvas.toDataURL('image/png');
     link.click();
-  }, [nodes, connections, problem, getPortPos, is3D, models]);
+  }, [viewNodes, connections, problem, getPortPos, is3D, models]);
 
   // Add Component from Catalog to Canvas
   const handleAddComponent = (templateItem: typeof COMPONENT_CATALOG[0]['items'][0]) => {
@@ -901,13 +977,15 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
     const rect = canvasRef.current?.getBoundingClientRect();
     const center = { x: ((rect?.width || 720) / 2 - pan.x) / zoom - 87, y: ((rect?.height || 600) / 2 - pan.y) / zoom - 38 };
     const slots = [0, -1, 1, -2, 2].flatMap(row => [0, 1, -1, 2, -2].map(col => ({
-      x: Math.round(center.x + col * 212), y: Math.round(center.y + row * 120),
+      x: Math.round(center.x + col * 285), y: Math.round(center.y + row * (is3D ? 194 : 160)),
     })));
-    const position = slots.find(({ x, y }) =>
+    const screenSlot = slots.find(({ x, y }) =>
       x * zoom + pan.x >= 0 && (x + 175) * zoom + pan.x <= (rect?.width || 720) &&
       y * zoom + pan.y >= 0 && (y + 76) * zoom + pan.y <= (rect?.height || 600) &&
-      nodes.every(node => x >= node.x + node.width + 10 || x + 185 <= node.x || y >= node.y + node.height + 10 || y + 86 <= node.y)
+      viewNodes.every(node => x >= node.x + node.width + 10 || x + 185 <= node.x || y >= node.y + node.height + (is3D?44:10) || y + (is3D?120:86) <= node.y)
     ) || center;
+    const world = unproject(screenSlot.x+87.5,screenSlot.y+38);
+    const position = {x:world.x-87.5,y:world.y-38};
     const newNode: HLDNode = {
       id,
       type: templateItem.type,
@@ -929,16 +1007,60 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
     pushHistorySnapshot(nextNodes, connections);
   };
 
-  // Dragging Nodes
-  const handleNodeMouseDown = (e: React.MouseEvent, nodeId: string) => {
+  const facingPort = (from: HLDNode, to: HLDNode): HLDConnection['fromPort'] => {
+    const dx = to.x + to.width / 2 - from.x - from.width / 2;
+    const dy = to.y + to.height / 2 - from.y - from.height / 2;
+    return Math.abs(dx) >= Math.abs(dy) ? (dx < 0 ? 'left' : 'right') : (dy < 0 ? 'top' : 'bottom');
+  };
+
+  const finishConnection = (targetId: string, port?: HLDConnection['toPort']) => {
+    if (!connectingStart) return;
+    setConnectingStart(null);
+    const source = viewNodes.find(n => n.id === connectingStart.nodeId);
+    const target = viewNodes.find(n => n.id === targetId);
+    if (!source || !target || source === target) return;
+    const edge: HLDConnection = {
+      id: 'conn-' + Date.now(),
+      fromNodeId: source.id, toNodeId: target.id,
+      fromPort: connectingStart.automatic ? facingPort(source, target) : connectingStart.port,
+      toPort: port || facingPort(target, source),
+      label: connLabelInput, style: connStyleInput, color: connColorInput,
+    };
+    const next = [...connections, edge];
+    setConnections(next);
+    pushHistorySnapshot(nodes, next);
+    setActiveTool('select');
+  };
+
+  const startConnection = (e: React.PointerEvent, nodeId: string, port?: HLDConnection['fromPort']) => {
     e.stopPropagation();
-    if (activeTool === 'connect') return;
+    if (!e.isPrimary || e.button !== 0) return;
+    if (run.running) return;
+    if (connectingStart) {
+      finishConnection(nodeId, port);
+      return;
+    }
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setSelectedNodeId(null);
+    setSelectedConnId(null);
+    setMouseCanvasPos(screenToCanvas(e.clientX, e.clientY));
+    setConnectingStart({ nodeId, port: port || 'right', automatic: !port });
+  };
+
+  // Dragging Nodes
+  const handleNodePointerDown = (e: React.PointerEvent, nodeId: string) => {
+    e.stopPropagation();
+    if (!e.isPrimary || e.button !== 0 || (e.target as Element).closest('button')) return;
+    if (!run.running && (connectingStart || activeTool === 'connect')) return startConnection(e, nodeId);
+    e.currentTarget.setPointerCapture(e.pointerId);
 
     const node = nodes.find(n => n.id === nodeId);
     if (!node) return;
+    if (lab) {setInspection(nodeId); setInspectTick(t=>t+1);}
 
     dragStartPosRef.current = { x: node.x, y: node.y };
-    const canvasPos = screenToCanvas(e.clientX, e.clientY);
+    const view = screenToCanvas(e.clientX, e.clientY);
+    const canvasPos = unproject(view.x,view.y);
     setDraggingNodeId(nodeId);
     setDragOffset({
       x: canvasPos.x - node.x,
@@ -949,9 +1071,11 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
     setContextMenu(null);
   };
 
-  const handleCanvasMouseMove = (e: React.MouseEvent) => {
-    const canvasPos = screenToCanvas(e.clientX, e.clientY);
-    setMouseCanvasPos(canvasPos);
+  const handleCanvasPointerMove = (e: React.PointerEvent) => {
+    if (!e.isPrimary || !(connectingStart || draggingNodeId || isPanning)) return;
+    const view = screenToCanvas(e.clientX, e.clientY);
+    setMouseCanvasPos(view);
+    const canvasPos = unproject(view.x,view.y);
 
     if (isPanning) {
       setPan({
@@ -984,7 +1108,8 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
     }
   };
 
-  const handleCanvasMouseUp = () => {
+  const handleCanvasPointerUp = (e: React.PointerEvent) => {
+    if (!e.isPrimary) return;
     if (draggingNodeId && dragStartPosRef.current) {
       const movedNode = nodes.find(n => n.id === draggingNodeId);
       if (movedNode && (movedNode.x !== dragStartPosRef.current.x || movedNode.y !== dragStartPosRef.current.y)) {
@@ -994,37 +1119,21 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
     dragStartPosRef.current = null;
     setDraggingNodeId(null);
     setIsPanning(false);
-    if (connectingStart) {
+    if (!connectingStart) return;
+    // Pointer capture keeps the gesture alive outside the source, so hit-test the release.
+    const hit = document.elementFromPoint(e.clientX, e.clientY);
+    const target = hit?.closest<HTMLElement>('[data-node-id]');
+    if (!target || !canvasRef.current?.contains(target)) {
       setConnectingStart(null);
+    } else if (target.dataset.nodeId !== connectingStart.nodeId) {
+      const side = hit?.closest<HTMLElement>('[data-port]')?.dataset.port;
+      finishConnection(target.dataset.nodeId!, side as HLDConnection['toPort'] | undefined);
     }
-  };
-
-  // Port Click to Connect
-  const handlePortMouseDown = (e: React.MouseEvent, nodeId: string, port: 'top' | 'right' | 'bottom' | 'left') => {
-    e.stopPropagation();
-    if (!connectingStart) {
-      setConnectingStart({ nodeId, port });
-    } else {
-      if (connectingStart.nodeId !== nodeId) {
-        const newConn: HLDConnection = {
-          id: `conn-${Date.now()}`,
-          fromNodeId: connectingStart.nodeId,
-          toNodeId: nodeId,
-          fromPort: connectingStart.port,
-          toPort: port,
-          label: connLabelInput,
-          style: connStyleInput,
-          color: connColorInput || '#818cf8'
-        };
-        const nextConns = [...connections, newConn];
-        setConnections(nextConns);
-        pushHistorySnapshot(nodes, nextConns);
-      }
-      setConnectingStart(null);
-    }
+    // Releasing on the source arms click-to-connect.
   };
 
   const handleClearCanvas = () => {
+    setConnectingStart(null);
     setNodes([]);
     setConnections([]);
     setSelectedNodeId(null);
@@ -1033,6 +1142,7 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
   };
 
   const handleLoadTemplate = (tmpl: typeof PREBUILT_TEMPLATES[0]) => {
+    setConnectingStart(null);
     const nextNodes = tmpl.nodes as HLDNode[];
     const nextConns = tmpl.connections as HLDConnection[];
     setNodes(nextNodes);
@@ -1040,7 +1150,7 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
     setSelectedNodeId(null);
     setSelectedConnId(null);
     pushHistorySnapshot(nextNodes, nextConns);
-    setTimeout(() => handleFitToScreen(), 100);
+    setFitRequest(v=>v+1);
   };
 
   const handleRevealReferenceSolution = () => {
@@ -1133,7 +1243,7 @@ Provide an authoritative, highly structured Principal Review with:
   };
 
   return (
-    <div className={`w-full space-y-4 ${isFullscreen ? 'fixed inset-0 z-[9999] bg-slate-950 p-3 sm:p-4 flex flex-col w-screen h-screen overflow-hidden' : ''}`}>
+    <div ref={studioRef} className={`w-full space-y-4 ${isFullscreen ? 'fixed inset-0 z-[9999] bg-slate-950 p-2 sm:p-3 flex flex-col w-screen h-[100dvh] overflow-auto' : ''}`}>
       
       {/* ── Top Header Toolbar ── */}
       <div className="p-3.5 sm:p-4 rounded-3xl bg-slate-950 border border-slate-800 shadow-2xl flex flex-wrap items-center justify-between gap-3 flex-shrink-0">
@@ -1190,7 +1300,12 @@ Provide an authoritative, highly structured Principal Review with:
         </div>
 
         {studioMode === 'studio' && (
-          <div className="flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-900 p-1 text-xs font-semibold">
+          <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-700 bg-slate-900 p-1 text-xs font-semibold">
+            <button aria-pressed={lab} className="rounded-lg bg-cyan-400 px-3 py-1.5 text-slate-950" onClick={()=>{setLab(!lab);setIsSidebarOpen(lab);setInspection('');}}>Traffic lab{run.running && !lab?' (running)':''}</button>
+            <button disabled={run.running} aria-pressed={activeTool === 'connect'} onClick={() => {
+              setConnectingStart(null);
+              setActiveTool(t => t === 'connect' ? 'select' : 'connect');
+            }} className={activeTool === 'connect' ? 'rounded-lg bg-cyan-700 px-3 py-1.5 text-white' : 'px-3 py-1.5 text-cyan-300'}>Connect</button>
             {['2D', '3D'].map(mode => (
               <button key={mode} aria-pressed={is3D === (mode === '3D')}
                 onClick={() => { setModelError(false); setIs3D(mode === '3D'); }}
@@ -1198,21 +1313,26 @@ Provide an authoritative, highly structured Principal Review with:
                 {mode === '3D' ? <Box size={15} /> : <Square size={15} />}{mode}
               </button>
             ))}
-            {is3D && <button title="Rotate 3D models" aria-label="Rotate 3D models" className="p-1.5 text-slate-300 hover:text-white" onClick={() => setAngle(a => a === 1 ? -1 : a + 1)}><RotateCcw size={15} /></button>}
+            {is3D && <button title="Rotate 3D models" aria-label="Rotate 3D models" className="p-1.5 text-slate-300 hover:text-white" onClick={() => {setAngle(a => a === 1 ? -1 : a + 1);setYaw(a=>a>=135?a-315:a+45);}}><RotateCcw size={15} /></button>}
+            {is3D && <div className="flex gap-2 px-1 text-[10px] text-slate-300">
+              <label>Orbit {yaw}&deg;<input className="block w-20 accent-cyan-400" aria-label="Orbit" type="range" min="-180" max="180" value={yaw} onChange={e=>setYaw(+e.target.value)}/></label>
+              <label>Tilt {tilt}&deg;<input className="block w-16 accent-cyan-400" aria-label="Tilt" type="range" min="20" max="78" value={tilt} onChange={e=>setTilt(+e.target.value)}/></label>
+              <button onClick={()=>{setYaw(24);setTilt(36);setAngle(1);setFitRequest(v=>v+1);}}>Reset view</button>
+            </div>}
             {is3D && !models.client && <span role="status" className="px-2 text-slate-300">Loading models...</span>}
             {modelError && <span role="alert" className="text-amber-300">Could not load models. Try 3D again.</span>}
           </div>
         )}
 
         {/* Right Action Tools: Undo/Redo, Snap, Export PNG, Templates, Reveal, Fit, Fullscreen, AI Review */}
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           
           {/* Undo / Redo */}
           {studioMode === 'studio' && (
             <div className="flex items-center bg-slate-900 border border-slate-800 rounded-2xl p-0.5">
               <button
                 onClick={handleUndo}
-                disabled={!canUndo}
+                disabled={run.running || !canUndo}
                 className="p-2 rounded-xl text-slate-400 hover:text-slate-100 disabled:opacity-30 disabled:cursor-not-allowed hover:bg-slate-800 transition-colors cursor-pointer"
                 title="Undo (Ctrl+Z)"
               >
@@ -1220,7 +1340,7 @@ Provide an authoritative, highly structured Principal Review with:
               </button>
               <button
                 onClick={handleRedo}
-                disabled={!canRedo}
+                disabled={run.running || !canRedo}
                 className="p-2 rounded-xl text-slate-400 hover:text-slate-100 disabled:opacity-30 disabled:cursor-not-allowed hover:bg-slate-800 transition-colors cursor-pointer"
                 title="Redo (Ctrl+Y)"
               >
@@ -1280,7 +1400,7 @@ Provide an authoritative, highly structured Principal Review with:
               {PREBUILT_TEMPLATES.map((tmpl) => (
                 <button
                   key={tmpl.id}
-                  onClick={() => handleLoadTemplate(tmpl)}
+                  disabled={run.running} onClick={() => handleLoadTemplate(tmpl)}
                   className="w-full text-left p-2.5 rounded-xl hover:bg-slate-900 transition-colors text-xs space-y-0.5 cursor-pointer"
                 >
                   <p className="font-bold text-slate-200">{tmpl.title}</p>
@@ -1304,7 +1424,7 @@ Provide an authoritative, highly structured Principal Review with:
 
           {/* Fullscreen Toggle Button */}
           <button
-            onClick={() => setIsFullscreen(!isFullscreen)}
+            onClick={toggleFullscreen}
             className={`px-3 py-2 rounded-2xl border text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-md ${
               isFullscreen 
                 ? 'bg-teal-950 border-teal-500/60 text-teal-300 hover:bg-teal-900' 
@@ -1395,8 +1515,18 @@ Provide an authoritative, highly structured Principal Review with:
         <div className={`flex flex-col lg:flex-row gap-4 items-start relative w-full ${isFullscreen ? 'flex-1 min-h-0 h-full' : 'min-h-[720px]'}`}>
           
           {/* ── LEFT: Extensible Component Library Box ── */}
+          {lab && <TrafficPanel nodes={nodes} connections={connections} run={run} inspectTick={inspectTick} selected={inspection} select={setInspection}
+            fullscreen={isFullscreen} close={()=>{setLab(false);setIsSidebarOpen(true);}} scenario={loadScenario}
+            configure={(id,simulation)=>{
+              const next=nodes.map(n=>n.id===id?{...n,simulation}:n);
+              setNodes(next);pushHistorySnapshot(next,connections);
+            }}
+            configureLink={(id,simulation)=>{
+              const next=connections.map(e=>e.id===id?{...e,simulation}:e);
+              setConnections(next);pushHistorySnapshot(nodes,next);
+            }}/>}
           {isSidebarOpen && (
-            <div className={`w-full lg:w-72 glass-panel p-4 rounded-3xl border border-slate-800/80 bg-slate-950/95 flex flex-col space-y-4 overflow-y-auto custom-scrollbar flex-shrink-0 animate-fadeIn ${isFullscreen ? 'h-full max-h-none' : 'max-h-[780px]'}`}>
+            <div className={`w-full lg:w-72 glass-panel p-4 rounded-3xl border border-slate-800/80 bg-slate-950/95 flex flex-col space-y-4 overflow-y-auto custom-scrollbar flex-shrink-0 animate-fadeIn ${isFullscreen ? 'max-lg:max-h-[36vh] lg:h-full lg:max-h-none' : 'max-h-[780px]'}`}>
               
               {/* Header with "Hide Library" button directly inside the library box */}
               <div className="flex items-center justify-between pb-3 border-b border-slate-800">
@@ -1432,7 +1562,7 @@ Provide an authoritative, highly structured Principal Review with:
                         return (
                           <button
                             key={item.type}
-                            onClick={() => handleAddComponent(item)}
+                            disabled={run.running} onClick={() => handleAddComponent(item)}
                             className="flex items-center gap-3 p-2.5 rounded-2xl bg-slate-900/90 hover:bg-slate-850 border border-slate-800/80 hover:border-indigo-500/60 text-left transition-all cursor-pointer group shadow-sm"
                           >
                             {is3D && models[item.type] ? (
@@ -1463,7 +1593,7 @@ Provide an authoritative, highly structured Principal Review with:
                   <span>Interactive Instructions</span>
                 </p>
                 <p className="text-slate-400">1. Click any component above to drop it.</p>
-                <p className="text-slate-400">2. Drag node connector dots to draw arrows.</p>
+                <p className="text-slate-400">2. Drag a dot onto another component or click two dots.</p>
                 <p className="text-slate-400">3. Click <strong>AI Review</strong> to grade your topology.</p>
               </div>
             </div>
@@ -1472,15 +1602,18 @@ Provide an authoritative, highly structured Principal Review with:
           {/* ── CENTER / RIGHT: Interactive High-Level Design Canvas ── */}
           <div 
             ref={canvasRef}
-            onMouseMove={handleCanvasMouseMove}
-            onMouseUp={handleCanvasMouseUp}
+            onPointerMove={handleCanvasPointerMove}
+            onPointerUp={handleCanvasPointerUp}
+            onPointerCancel={() => { setConnectingStart(null); setDraggingNodeId(null); setIsPanning(false); }}
             onContextMenu={(e) => {
               // Right-click on empty canvas closes node context menu
               e.preventDefault();
               setContextMenu(null);
             }}
-            onMouseDown={(e) => {
-              // Drag on background starts canvas panning
+            onPointerDown={(e) => {
+              if (!e.isPrimary || e.button !== 0 || (e.target as Element).closest('button,input,select,[data-connection]')) return;
+              setConnectingStart(null);
+              e.currentTarget.setPointerCapture(e.pointerId);
               setIsPanning(true);
               setPanStart({ x: e.clientX - pan.x, y: e.clientY - pan.y });
               setSelectedNodeId(null);
@@ -1489,24 +1622,36 @@ Provide an authoritative, highly structured Principal Review with:
             }}
             className={`flex-1 glass-panel rounded-3xl border border-slate-800 bg-slate-950 overflow-hidden relative shadow-2xl w-full ${isFullscreen ? 'h-full min-h-0' : 'min-h-[720px]'}`}
             style={{
-              cursor: isPanning ? 'grabbing' : 'grab'
+              touchAction: 'none', cursor: connectingStart ? 'crosshair' : isPanning ? 'grabbing' : 'grab'
             }}
           >
             
+            {(connectingStart || activeTool === 'connect') && (
+              <div role="status" className="absolute top-16 left-1/2 -translate-x-1/2 z-20 pointer-events-none rounded-xl bg-slate-950 px-3 py-2 text-xs text-amber-200">
+                {connectingStart ? 'Choose the destination' : 'Choose the first component'} - Esc to cancel
+              </div>
+            )}
             {/* Canvas Background Grid Pattern */}
-            <div 
-              className="absolute inset-0 pointer-events-none opacity-40"
-              style={{
-                backgroundImage: is3D ? 'linear-gradient(30deg, transparent 49%, #334661 50%, transparent 51%), linear-gradient(-30deg, transparent 49%, #334661 50%, transparent 51%)' : `radial-gradient(circle, rgba(148, 163, 184, 0.15) 1.5px, transparent 1.5px)`,
-                backgroundSize: is3D ? `${64 * zoom}px ${37 * zoom}px` : `${24 * zoom}px ${24 * zoom}px`,
-                backgroundPosition: `${pan.x}px ${pan.y}px`
-              }}
-            />
+            {is3D ? (
+              <svg className="absolute inset-0 pointer-events-none w-full h-full" aria-hidden>
+                <defs>
+                  <pattern id="ground-plane" width="64" height="64" patternUnits="userSpaceOnUse"
+                    patternTransform={'translate('+pan.x+' '+pan.y+') scale('+zoom+' '+zoom*depth+') rotate('+yaw+')'}>
+                    <path d="M64 0H0V64" fill="none" stroke="#30445f" strokeWidth="1.4"/>
+                    <circle r="2" fill="#6281a6"/>
+                  </pattern>
+                </defs>
+                <rect width="100%" height="100%" fill="url(#ground-plane)"/>
+              </svg>
+            ) : <div className="absolute inset-0 pointer-events-none opacity-40" style={{
+              backgroundImage: 'radial-gradient(circle, rgba(148,163,184,0.3) 1.5px, transparent 1.5px)',
+              backgroundSize: (24*zoom)+'px '+(24*zoom)+'px', backgroundPosition: pan.x+'px '+pan.y+'px'
+            }}/>}
 
             {/* ── Floating "Show Library" Button when Sidebar is Hidden ── */}
             {!isSidebarOpen && (
               <button
-                onClick={() => setIsSidebarOpen(true)}
+                onClick={() => {setLab(false);setIsSidebarOpen(true);}}
                 className="absolute top-4 left-4 z-20 px-3.5 py-2 rounded-2xl bg-indigo-600/90 hover:bg-indigo-600 text-white text-xs font-bold shadow-2xl border border-indigo-400/60 backdrop-blur-md flex items-center gap-2 cursor-pointer transition-all hover:scale-105"
                 title="Open Component Library"
               >
@@ -1548,9 +1693,9 @@ Provide an authoritative, highly structured Principal Review with:
             </div>
 
             {/* ── Floating Canvas Viewport & Tooling Controls (Bottom Center) ── */}
-            <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center gap-2 bg-slate-900/90 border border-slate-800/90 p-2 rounded-2xl shadow-2xl backdrop-blur-md">
+            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 w-max max-w-[96%] flex flex-wrap justify-center items-center gap-2 bg-slate-900/90 border border-slate-800/90 p-2 rounded-2xl shadow-2xl backdrop-blur-md">
               {/* Connector Protocol Preset & Options */}
-              <div className="flex items-center space-x-1.5 pr-2 border-r border-slate-800">
+              <div style={{display:lab && !connectingStart && activeTool!=='connect'?'none':'flex'}} className="items-center flex-wrap space-x-1.5 pr-2 border-r border-slate-800">
                 <select
                   onChange={(e) => {
                     const preset = CONNECTION_PRESETS.find(p => p.label === e.target.value);
@@ -1597,7 +1742,7 @@ Provide an authoritative, highly structured Principal Review with:
               {/* Zoom Controls */}
               <div className="flex items-center space-x-1 pr-2 border-r border-slate-800">
                 <button
-                  onClick={() => setZoom(z => Math.max(0.35, z - 0.15))}
+                  onClick={() => setZoom(z => Math.max(0.22, z - 0.15))}
                   className="p-1.5 rounded-xl hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
                   title="Zoom Out"
                 >
@@ -1625,7 +1770,7 @@ Provide an authoritative, highly structured Principal Review with:
               {/* Actions: Delete & Clear */}
               {(selectedNodeId || selectedConnId) && (
                 <button
-                  onClick={handleDeleteSelected}
+                  disabled={run.running} onClick={handleDeleteSelected}
                   className="px-2.5 py-1.5 rounded-xl bg-rose-950 border border-rose-800 text-rose-300 hover:bg-rose-900 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors shadow-sm"
                   title="Delete Selected Item"
                 >
@@ -1635,12 +1780,12 @@ Provide an authoritative, highly structured Principal Review with:
               )}
 
               <button
-                onClick={handleClearCanvas}
+                disabled={run.running} onClick={handleClearCanvas}
                 className="px-2.5 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-slate-200 text-xs font-bold cursor-pointer transition-colors"
-                title="Clear Canvas"
+                title="Clear Canvas" aria-label="Clear canvas"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                <span>Reset</span>
+                <span>Clear canvas</span>
               </button>
             </div>
 
@@ -1654,18 +1799,18 @@ Provide an authoritative, highly structured Principal Review with:
               {/* SVG Connecting Lines Layer */}
               <svg className="absolute inset-0 overflow-visible w-full h-full pointer-events-none">
                 <defs>
-                  <marker id="arrow-solid" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <marker id="arrow-solid" viewBox="0 0 10 10" refX="15" refY="5" markerWidth="8" markerHeight="8" overflow="visible" orient="auto-start-reverse">
                     <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#818cf8" />
                   </marker>
-                  <marker id="arrow-selected" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <marker id="arrow-selected" viewBox="0 0 10 10" refX="15" refY="5" markerWidth="8" markerHeight="8" overflow="visible" orient="auto-start-reverse">
                     <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#f43f5e" />
                   </marker>
                 </defs>
 
                 {/* Render Permanent Connections */}
                 {connections.map((conn) => {
-                  const fromNode = nodes.find(n => n.id === conn.fromNodeId);
-                  const toNode = nodes.find(n => n.id === conn.toNodeId);
+                  const fromNode = viewNodes.find(n => n.id === conn.fromNodeId);
+                  const toNode = viewNodes.find(n => n.id === conn.toNodeId);
                   if (!fromNode || !toNode) return null;
 
                   const p1 = getPortPos(fromNode, conn.fromPort);
@@ -1682,10 +1827,10 @@ Provide an authoritative, highly structured Principal Review with:
 
                   const pathD = `M ${p1.x} ${p1.y} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${p2.x} ${p2.y}`;
                   const midX = (p1.x + p2.x) / 2;
-                  const midY = (p1.y + p2.y) / 2;
+                  const midY = (p1.y + p2.y) / 2 - 16;
 
                   return (
-                    <g key={conn.id} className="pointer-events-auto cursor-pointer" onClick={(e) => { e.stopPropagation(); setSelectedConnId(conn.id); setSelectedNodeId(null); }}>
+                    <g data-connection={conn.id} key={conn.id} className="pointer-events-auto cursor-pointer" onClick={(e) => { e.stopPropagation(); setSelectedConnId(conn.id); if(lab) { setInspection(conn.id);setInspectTick(t=>t+1); } setSelectedNodeId(null); }}>
                       <path
                         d={pathD}
                         fill="none"
@@ -1695,17 +1840,24 @@ Provide an authoritative, highly structured Principal Review with:
                       <path
                         d={pathD}
                         fill="none"
-                        stroke={isSelected ? '#f43f5e' : (conn.color || '#818cf8')}
-                        strokeWidth={isSelected ? 3 : 2}
+                        stroke={run.frame?.faults[conn.id] ? '#f43f5e' : isSelected ? '#f43f5e' : (conn.color || '#818cf8')}
+                        strokeWidth={isSelected ? 4 : 2.6}
                         strokeDasharray={conn.style === 'dashed' ? '5,5' : 'none'}
                         markerEnd={isSelected ? 'url(#arrow-selected)' : 'url(#arrow-solid)'}
                       />
+                      {run.frame && run.frame.counts[conn.id]>0 && <>
+                        <text x={midX} y={midY+32} fill="#67e8f9" fontSize={11} textAnchor="middle">{run.frame.counts[conn.id]}</text>
+                        {run.running && !run.paused && run.frame.now-run.frame.lastHop[conn.id]<Math.min(800,420*run.speed+2) &&
+                          <circle r="5" fill="#a5f3fc" stroke="#0891b2" pointerEvents="none">
+                            <animateMotion dur="0.45s" repeatCount="indefinite" path={pathD}/>
+                          </circle>}
+                      </>}
                       {conn.label && (
                         <g transform={`translate(${midX}, ${midY})`}>
                           <rect
-                            x={-conn.label.length * 3.5 - 6}
+                            x={-conn.label.length * 4.4 - 6}
                             y={-10}
-                            width={conn.label.length * 7 + 12}
+                            width={conn.label.length * 8.8 + 12}
                             height={18}
                             rx={6}
                             fill="#020617"
@@ -1717,7 +1869,7 @@ Provide an authoritative, highly structured Principal Review with:
                             y={3}
                             textAnchor="middle"
                             fill={isSelected ? '#f43f5e' : '#cbd5e1'}
-                            fontSize={9}
+                            fontSize={Math.min(13,10/zoom)}
                             fontWeight="bold"
                             fontFamily="monospace"
                           >
@@ -1731,7 +1883,7 @@ Provide an authoritative, highly structured Principal Review with:
 
                 {/* Render In-Progress Connection Line */}
                 {connectingStart && (() => {
-                  const fromNode = nodes.find(n => n.id === connectingStart.nodeId);
+                  const fromNode = viewNodes.find(n => n.id === connectingStart.nodeId);
                   if (!fromNode) return null;
                   const p1 = getPortPos(fromNode, connectingStart.port);
                   return (
@@ -1749,9 +1901,11 @@ Provide an authoritative, highly structured Principal Review with:
               </svg>
 
               {/* Render Architectural Nodes */}
-              {nodes.map((node) => {
+              {viewNodes.map((node) => {
                 const IconCmp = ICON_MAP[node.iconKey] || Box;
                 const isSelected = selectedNodeId === node.id;
+                const metric = run.frame?.stats[node.id];
+                const original = nodes.find(item=>item.id===node.id)!;
                 const sprite = is3D && (models[node.type] || models[node.iconKey] || models.app_server);
 
                 return (
@@ -1759,8 +1913,9 @@ Provide an authoritative, highly structured Principal Review with:
                     key={node.id}
                     title={[node.label, node.sublabel, node.notes].filter(Boolean).join(' | ')}
                     data-component={node.type}
-                    onMouseDown={(e) => handleNodeMouseDown(e, node.id)}
-                    onContextMenu={(e) => handleNodeContextMenu(e, node)}
+                    data-node-id={node.id}
+                    onPointerDown={(e) => handleNodePointerDown(e, node.id)}
+                    onContextMenu={(e) => handleNodeContextMenu(e, original)}
                     style={{
                       left: `${node.x}px`,
                       top: `${node.y}px`,
@@ -1772,12 +1927,15 @@ Provide an authoritative, highly structured Principal Review with:
                       sprite ? (isSelected ? 'border-indigo-400 bg-indigo-950/30' : 'border-transparent hover:border-slate-600') : isSelected ? 'border-indigo-400 bg-slate-900/95' : `${node.borderColor} ${node.bgColor} hover:border-indigo-400/80`
                     }`}
                   >
+                    {metric && <span className="absolute -top-9 left-1/2 -translate-x-1/2 z-10 whitespace-nowrap rounded-md bg-slate-950 px-1.5 py-0.5 pointer-events-none" style={{fontSize:Math.min(17,11/zoom),color:({Failed:'#fb7185',Overloaded:'#fb923c',Busy:'#fde047',Scaling:'#60a5fa',Healthy:'#34d399'} as Record<string,string>)[metric.health]}}>
+                      {metric.health} / {metric.cpu}% / Q {metric.queue}
+                    </span>}
                     {sprite ? (
                       <>
                         <div className="absolute inset-x-8 bottom-5 h-6 rounded-[50%] blur-md" style={{background: node.glowColor}} />
-                        <img alt="" draggable={false} src={sprite.src} className="pointer-events-none absolute -top-2 left-1/2 h-16 w-16 -translate-x-1/2 drop-shadow-[0_6px_4px_rgba(0,0,0,.65)]" />
-                        <span className={`absolute bottom-0 left-1/2 max-w-full -translate-x-1/2 whitespace-nowrap truncate rounded-md border bg-slate-900 px-2 py-1 text-[10px] font-semibold text-white ${node.borderColor}`}>{node.label}</span>
-                        <button title="Edit Node Properties" onClick={e => { e.stopPropagation(); setEditingNode(node); }} className="absolute right-1 top-1 rounded-md bg-slate-900 p-1 text-slate-400 hover:text-white"><Edit2 size={12} /></button>
+                        <InfrastructureModel key={node.type} type={node.type} color={node.glowColor} yaw={yaw} tilt={tilt} fallback={sprite.src}/>
+                        <span style={{fontSize: Math.min(16,11/zoom)}} className={`absolute bottom-0 left-1/2 max-w-[120%] -translate-x-1/2 whitespace-nowrap truncate rounded-md border bg-slate-900 px-2 py-1 text-[10px] font-semibold text-white ${node.borderColor}`}>{node.label}</span>
+                        <button title="Edit Node Properties" onClick={e => { e.stopPropagation(); setEditingNode(original); }} className="absolute right-1 top-1 rounded-md bg-slate-900 p-1 text-slate-400 hover:text-white"><Edit2 size={12} /></button>
                       </>
                     ) : (
                     <div className="flex items-start justify-between gap-2">
@@ -1793,7 +1951,7 @@ Provide an authoritative, highly structured Principal Review with:
                         </div>
                       </div>
                       <button
-                        onClick={(e) => { e.stopPropagation(); setEditingNode(node); }}
+                        onClick={(e) => { e.stopPropagation(); setEditingNode(original); }}
                         className="p-1 rounded-lg hover:bg-slate-800 text-slate-500 hover:text-slate-300 transition-colors"
                         title="Edit Node Properties"
                       >
@@ -1805,17 +1963,18 @@ Provide an authoritative, highly structured Principal Review with:
                     {/* Node Ports (Top, Right, Bottom, Left) */}
                     {(['top', 'right', 'bottom', 'left'] as const).map((port) => {
                       const posClass =
-                        port === 'top' ? 'top-[-5px] left-1/2 -translate-x-1/2' :
-                        port === 'bottom' ? 'bottom-[-5px] left-1/2 -translate-x-1/2' :
-                        port === 'left' ? 'left-[-5px] top-1/2 -translate-y-1/2' :
-                        'right-[-5px] top-1/2 -translate-y-1/2';
+                        port === 'top' ? 'top-[-9px] left-1/2 -translate-x-1/2' :
+                        port === 'bottom' ? 'bottom-[-9px] left-1/2 -translate-x-1/2' :
+                        port === 'left' ? 'left-[-9px] top-1/2 -translate-y-1/2' :
+                        'right-[-9px] top-1/2 -translate-y-1/2';
 
                       return (
                         <div
                           key={port}
-                          onMouseDown={(e) => handlePortMouseDown(e, node.id, port)}
+                          data-port={port}
+                          onPointerDown={(e) => startConnection(e, node.id, port)}
                           title={`Connect from ${port}`}
-                          className={`absolute w-3 h-3 rounded-full bg-slate-950 border-2 border-indigo-400 hover:bg-indigo-400 hover:scale-125 transition-all cursor-crosshair ${posClass}`}
+                          className={`absolute w-4 h-4 rounded-full bg-slate-950 border-2 after:absolute after:-inset-1.5 after:rounded-full ${connectingStart ? "border-amber-300" : "border-indigo-400"} hover:bg-indigo-400 hover:scale-125 cursor-crosshair ${posClass}`}
                         />
                       );
                     })}
