@@ -181,6 +181,7 @@ export const COMPONENT_CATALOG = [
   {
     category: 'Traffic & Gateways',
     items: [
+      { type: 'reverse_proxy', label: 'NGINX Reverse Proxy', sublabel: 'HTTP routing / TLS termination', iconKey: 'reverse_proxy', category: 'gateway' as const, color: 'text-emerald-400', bgColor: 'bg-emerald-950/40', borderColor: 'border-emerald-500/60', glowColor: 'rgba(52, 211, 153, 0.2)' },
       { type: 'load_balancer', label: 'Load Balancer (ALB / NLB)', sublabel: 'Round-Robin / Least Conn', iconKey: 'load_balancer', category: 'gateway' as const, color: 'text-amber-400', bgColor: 'bg-amber-950/40', borderColor: 'border-amber-500/60', glowColor: 'rgba(251, 191, 36, 0.2)' },
       { type: 'api_gateway', label: 'API Gateway (Kong / Envoy)', sublabel: 'Routing / TLS / SSL Termination', iconKey: 'api_gateway', category: 'gateway' as const, color: 'text-indigo-400', bgColor: 'bg-indigo-950/40', borderColor: 'border-indigo-500/60', glowColor: 'rgba(129, 140, 248, 0.2)' },
       { type: 'rate_limiter', label: 'Rate Limiter Middleware', sublabel: 'Token Bucket / Sliding Window', iconKey: 'rate_limiter', category: 'gateway' as const, color: 'text-violet-400', bgColor: 'bg-violet-950/40', borderColor: 'border-violet-500/60', glowColor: 'rgba(167, 139, 250, 0.2)' },
@@ -338,6 +339,38 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
 }) => {
   // Mode selection: Interactive Node Studio vs Excalidraw Whiteboard
   const [studioMode, setStudioMode] = useState<'studio' | 'excalidraw'>('studio');
+  const [is3D, setIs3D] = useState(false);
+  const [angle, setAngle] = useState(1);
+  const [filter, setFilter] = useState('');
+  const [models, setModels] = useState<Record<string, HTMLImageElement>>({});
+  const [modelError, setModelError] = useState(false);
+  const library = COMPONENT_CATALOG.map(section => ({
+    ...section,
+    items: section.items.filter(item => [item.label, item.sublabel, section.category, item.type]
+      .join(' ').toLowerCase().includes(filter.trim().toLowerCase())),
+  })).filter(section => section.items.length);
+  useEffect(() => {
+    if (!is3D) return;
+    let cancelled = false;
+    setModelError(false);
+    const load = async () => {
+      const next: Record<string, HTMLImageElement> = {};
+      await Promise.all(COMPONENT_CATALOG.flatMap(section => section.items.map(async item => {
+        const image = new Image();
+        image.src = '/infrastructure/' + item.type + '_' + angle + '.webp';
+        await image.decode();
+        next[item.type] = image;
+      })));
+      if (!cancelled) setModels(next);
+    };
+    load().catch(() => {
+      if (!cancelled) {
+        setModelError(true);
+        setIs3D(false);
+      }
+    });
+    return () => { cancelled = true; };
+  }, [is3D, angle]);
   const [excalidrawNotes, setExcalidrawNotes] = useState<string>('');
 
   // Initial starter state (starts with clean single entrypoint or empty canvas for practice)
@@ -791,6 +824,20 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
       const nw = node.width;
       const nh = node.height;
 
+      const model = is3D && models[node.type];
+      if (model) {
+        ctx.drawImage(model, nx + nw / 2 - 30, ny - 6, 60, 60);
+        drawRoundRectPath(nx, ny + nh - 23, nw, 23, 7);
+        ctx.fillStyle = '#152439';
+        ctx.fill();
+        ctx.fillStyle = '#f1f5f9';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = 'bold 11px sans-serif';
+        ctx.fillText(node.label, nx + nw / 2, ny + nh - 11, nw - 8);
+        return;
+      }
+
       // Node shadow
       ctx.shadowColor = 'rgba(0,0,0,0.5)';
       ctx.shadowBlur = 10;
@@ -828,7 +875,7 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
     link.download = `${(problem?.title || 'architecture-design').toLowerCase().replace(/[^a-z0-9]/g, '-')}.png`;
     link.href = canvas.toDataURL('image/png');
     link.click();
-  }, [nodes, connections, problem, getPortPos]);
+  }, [nodes, connections, problem, getPortPos, is3D, models]);
 
   // Add Component from Catalog to Canvas
   const handleAddComponent = (templateItem: typeof COMPONENT_CATALOG[0]['items'][0]) => {
@@ -851,13 +898,22 @@ export const HLDArchitectureCanvas: React.FC<HLDArchitectureCanvasProps> = ({
     }
 
     const id = `node-${Date.now()}`;
+    const rect = canvasRef.current?.getBoundingClientRect();
+    const center = { x: ((rect?.width || 720) / 2 - pan.x) / zoom - 87, y: ((rect?.height || 600) / 2 - pan.y) / zoom - 38 };
+    const slots = [0, -1, 1, -2, 2].flatMap(row => [0, 1, -1, 2, -2].map(col => ({
+      x: Math.round(center.x + col * 212), y: Math.round(center.y + row * 120),
+    })));
+    const position = slots.find(({ x, y }) =>
+      x * zoom + pan.x >= 0 && (x + 175) * zoom + pan.x <= (rect?.width || 720) &&
+      y * zoom + pan.y >= 0 && (y + 76) * zoom + pan.y <= (rect?.height || 600) &&
+      nodes.every(node => x >= node.x + node.width + 10 || x + 185 <= node.x || y >= node.y + node.height + 10 || y + 86 <= node.y)
+    ) || center;
     const newNode: HLDNode = {
       id,
       type: templateItem.type,
       label: templateItem.label,
       sublabel: templateItem.sublabel,
-      x: -pan.x / zoom + 260 + (Math.random() * 80),
-      y: -pan.y / zoom + 180 + (Math.random() * 80),
+      ...position,
       width: 175,
       height: 76,
       category: templateItem.category,
@@ -1133,6 +1189,21 @@ Provide an authoritative, highly structured Principal Review with:
           </button>
         </div>
 
+        {studioMode === 'studio' && (
+          <div className="flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-900 p-1 text-xs font-semibold">
+            {['2D', '3D'].map(mode => (
+              <button key={mode} aria-pressed={is3D === (mode === '3D')}
+                onClick={() => { setModelError(false); setIs3D(mode === '3D'); }}
+                className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 cursor-pointer ${is3D === (mode === '3D') ? 'bg-indigo-600 text-white' : 'text-slate-300 hover:bg-slate-800'}`}>
+                {mode === '3D' ? <Box size={15} /> : <Square size={15} />}{mode}
+              </button>
+            ))}
+            {is3D && <button title="Rotate 3D models" aria-label="Rotate 3D models" className="p-1.5 text-slate-300 hover:text-white" onClick={() => setAngle(a => a === 1 ? -1 : a + 1)}><RotateCcw size={15} /></button>}
+            {is3D && !models.client && <span role="status" className="px-2 text-slate-300">Loading models...</span>}
+            {modelError && <span role="alert" className="text-amber-300">Could not load models. Try 3D again.</span>}
+          </div>
+        )}
+
         {/* Right Action Tools: Undo/Redo, Snap, Export PNG, Templates, Reveal, Fit, Fullscreen, AI Review */}
         <div className="flex items-center gap-2">
           
@@ -1347,7 +1418,10 @@ Provide an authoritative, highly structured Principal Review with:
               </div>
 
               <div className="space-y-4 flex-1">
-                {COMPONENT_CATALOG.map((section, sIdx) => (
+                <input type="search" value={filter} onChange={e => setFilter(e.target.value)} aria-label="Search components" placeholder="Search Kafka, NGINX, CDN..."
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 p-2 text-xs text-white placeholder:text-slate-400 focus:border-indigo-400" />
+                {!library.length && <p className="text-xs text-slate-400">No matching components.</p>}
+                {library.map((section, sIdx) => (
                   <div key={sIdx} className="space-y-2">
                     <p className="text-[10px] font-mono font-bold text-indigo-400 uppercase tracking-wider px-1">
                       {section.category}
@@ -1361,9 +1435,11 @@ Provide an authoritative, highly structured Principal Review with:
                             onClick={() => handleAddComponent(item)}
                             className="flex items-center gap-3 p-2.5 rounded-2xl bg-slate-900/90 hover:bg-slate-850 border border-slate-800/80 hover:border-indigo-500/60 text-left transition-all cursor-pointer group shadow-sm"
                           >
-                            <div className={`p-2 rounded-xl bg-slate-950 border border-slate-800 ${item.color} group-hover:scale-110 transition-transform`}>
+                            {is3D && models[item.type] ? (
+                              <img src={models[item.type].src} alt="" draggable={false} className="h-12 w-12 shrink-0 drop-shadow-lg" />
+                            ) : <div className={`p-2 rounded-xl bg-slate-950 border border-slate-800 ${item.color} group-hover:scale-110 transition-transform`}>
                               <IconCmp className="w-4 h-4" />
-                            </div>
+                            </div>}
                             <div className="flex-1 min-w-0">
                               <p className="text-xs font-bold text-slate-200 truncate group-hover:text-indigo-300 transition-colors">
                                 {item.label}
@@ -1421,8 +1497,8 @@ Provide an authoritative, highly structured Principal Review with:
             <div 
               className="absolute inset-0 pointer-events-none opacity-40"
               style={{
-                backgroundImage: `radial-gradient(circle, rgba(148, 163, 184, 0.15) 1.5px, transparent 1.5px)`,
-                backgroundSize: `${24 * zoom}px ${24 * zoom}px`,
+                backgroundImage: is3D ? 'linear-gradient(30deg, transparent 49%, #334661 50%, transparent 51%), linear-gradient(-30deg, transparent 49%, #334661 50%, transparent 51%)' : `radial-gradient(circle, rgba(148, 163, 184, 0.15) 1.5px, transparent 1.5px)`,
+                backgroundSize: is3D ? `${64 * zoom}px ${37 * zoom}px` : `${24 * zoom}px ${24 * zoom}px`,
                 backgroundPosition: `${pan.x}px ${pan.y}px`
               }}
             />
@@ -1676,10 +1752,13 @@ Provide an authoritative, highly structured Principal Review with:
               {nodes.map((node) => {
                 const IconCmp = ICON_MAP[node.iconKey] || Box;
                 const isSelected = selectedNodeId === node.id;
+                const sprite = is3D && (models[node.type] || models[node.iconKey] || models.app_server);
 
                 return (
                   <div
                     key={node.id}
+                    title={[node.label, node.sublabel, node.notes].filter(Boolean).join(' | ')}
+                    data-component={node.type}
                     onMouseDown={(e) => handleNodeMouseDown(e, node.id)}
                     onContextMenu={(e) => handleNodeContextMenu(e, node)}
                     style={{
@@ -1687,12 +1766,20 @@ Provide an authoritative, highly structured Principal Review with:
                       top: `${node.y}px`,
                       width: `${node.width}px`,
                       height: `${node.height}px`,
-                      boxShadow: isSelected ? `0 0 25px ${node.glowColor}, 0 0 0 2px #6366f1` : `0 4px 15px rgba(0,0,0,0.5)`,
+                      boxShadow: sprite && !isSelected ? 'none' : isSelected ? `0 0 25px ${node.glowColor}, 0 0 0 2px #6366f1` : `0 4px 15px rgba(0,0,0,0.5)`,
                     }}
                     className={`absolute rounded-2xl p-2.5 transition-shadow select-none pointer-events-auto cursor-move flex flex-col justify-between border ${
-                      isSelected ? 'border-indigo-400 bg-slate-900/95' : `${node.borderColor} ${node.bgColor} hover:border-indigo-400/80`
+                      sprite ? (isSelected ? 'border-indigo-400 bg-indigo-950/30' : 'border-transparent hover:border-slate-600') : isSelected ? 'border-indigo-400 bg-slate-900/95' : `${node.borderColor} ${node.bgColor} hover:border-indigo-400/80`
                     }`}
                   >
+                    {sprite ? (
+                      <>
+                        <div className="absolute inset-x-8 bottom-5 h-6 rounded-[50%] blur-md" style={{background: node.glowColor}} />
+                        <img alt="" draggable={false} src={sprite.src} className="pointer-events-none absolute -top-2 left-1/2 h-16 w-16 -translate-x-1/2 drop-shadow-[0_6px_4px_rgba(0,0,0,.65)]" />
+                        <span className={`absolute bottom-0 left-1/2 max-w-full -translate-x-1/2 whitespace-nowrap truncate rounded-md border bg-slate-900 px-2 py-1 text-[10px] font-semibold text-white ${node.borderColor}`}>{node.label}</span>
+                        <button title="Edit Node Properties" onClick={e => { e.stopPropagation(); setEditingNode(node); }} className="absolute right-1 top-1 rounded-md bg-slate-900 p-1 text-slate-400 hover:text-white"><Edit2 size={12} /></button>
+                      </>
+                    ) : (
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <div className={`p-1.5 rounded-xl bg-slate-950 border border-slate-800 ${node.color} flex-shrink-0`}>
@@ -1714,6 +1801,7 @@ Provide an authoritative, highly structured Principal Review with:
                       </button>
                     </div>
 
+                    )}
                     {/* Node Ports (Top, Right, Bottom, Left) */}
                     {(['top', 'right', 'bottom', 'left'] as const).map((port) => {
                       const posClass =

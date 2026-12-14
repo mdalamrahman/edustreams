@@ -30,11 +30,10 @@ import {
   Code2
 } from 'lucide-react';
 import { LLD_PROBLEMS, LLDProblem } from '../lib/lldData';
-import { renderKrokiDiagram } from '../lib/kroki';
 import { fetchGitHubMarkdown, CURATED_LLD_TOPICS, CuratedLLDTopic } from '../lib/githubLld';
 import { markLLDProblemSolved } from '../lib/analytics';
 import { requestMistralChat } from '../lib/mistral';
-import { convertCodeToUml } from '../lib/codeToUml';
+import { useClassDiagram } from '../lib/useClassDiagram';
 import { executeCode } from '../lib/compiler';
 import { GitHubArticleReader } from './GitHubArticleReader';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -76,12 +75,10 @@ export const LLDHub: React.FC<LLDHubProps> = () => {
   const [oopCode, setOopCode] = useState<string>('');
   const [codeOutput, setCodeOutput] = useState<string | null>(null);
   const [isRunningCode, setIsRunningCode] = useState(false);
-  const [compiledSuccessfully, setCompiledSuccessfully] = useState(false);
+  const { revision, compiledSuccessfully, setCompiledSuccessfully, diagramSvg, diagramError,
+    isGeneratingDiagram, handleGenerateDiagram } = useClassDiagram(oopCode, codeLanguage, activeProblem);
 
   // Diagram as popup modal
-  const [diagramSvg, setDiagramSvg] = useState<string | null>(null);
-  const [isGeneratingDiagram, setIsGeneratingDiagram] = useState(false);
-  const [diagramError, setDiagramError] = useState<string | null>(null);
   const [isDiagramModalOpen, setIsDiagramModalOpen] = useState(false);
   const [diagramZoom, setDiagramZoom] = useState<number>(1.0);
 
@@ -109,8 +106,6 @@ export const LLDHub: React.FC<LLDHubProps> = () => {
       setAiEvaluation(null);
       setIsEvaluationOpen(false);
       setDiagramZoom(1.0);
-      setDiagramSvg(null);
-      setDiagramError(null);
       setCompiledSuccessfully(false);
     }
   }, [activeProblem, codeLanguage]);
@@ -125,22 +120,6 @@ export const LLDHub: React.FC<LLDHubProps> = () => {
       });
     }
   }, [lldSubTab, selectedGithubTopic]);
-
-  const handleGenerateDiagram = async (codeStr: string, prob: LLDProblem = activeProblem!) => {
-    if (!prob) return;
-    setIsGeneratingDiagram(true);
-    setDiagramError(null);
-
-    const umlMarkup = convertCodeToUml(codeStr, codeLanguage, prob.title);
-    const res = await renderKrokiDiagram(umlMarkup, prob.diagramType || 'plantuml');
-    setIsGeneratingDiagram(false);
-
-    if (res.svg) {
-      setDiagramSvg(res.svg);
-    } else {
-      setDiagramError('Could not generate diagram. Ensure your code has valid class/interface definitions.');
-    }
-  };
 
   const handleCodeChange = (newCode: string | undefined) => {
     setOopCode(newCode || '');
@@ -171,22 +150,23 @@ export const LLDHub: React.FC<LLDHubProps> = () => {
       `⚡ LLD Compiler Run (${codeLanguage.toUpperCase()}): ${activeProblem.title}`
     );
 
+    const runRevision = revision.current;
     setIsRunningCode(true);
     setCodeOutput('⏳ Compiling via Online Compiler Engine...');
     setCompiledSuccessfully(false);
 
     try {
       const res = await executeCode(oopCode, codeLanguage as any, '', activeProblem.title);
-      setIsRunningCode(false);
+      if (revision.current !== runRevision) return;
 
       if (res.status === 'SUCCESS' && !res.stderr) {
         setCompiledSuccessfully(true);
         setCodeOutput(`✓ Compilation Successful (${codeLanguage.toUpperCase()})
 ${res.stdout ? `[Output]: ${res.stdout}` : ''}
 Execution Time: ${res.execution_time_ms}ms | Memory: ${res.memory_used_kb} KB
-✨ Code verified. Diagram synced automatically.`);
+✨ Code verified. Generating class diagram.`);
 
-        handleGenerateDiagram(oopCode, activeProblem);
+        handleGenerateDiagram();
       } else {
         setCompiledSuccessfully(false);
         setCodeOutput(`✗ Compilation Error (${codeLanguage.toUpperCase()}):
@@ -194,10 +174,12 @@ ${res.stderr || res.stdout || 'Syntax error detected. Fix your code and try agai
 ⚠️ Diagram will only be generated after successful compilation.`);
       }
     } catch {
+      if (revision.current === runRevision) {
+        setCompiledSuccessfully(false);
+        setCodeOutput('Compiler unavailable. Retry to verify this code.');
+      }
+    } finally {
       setIsRunningCode(false);
-      setCompiledSuccessfully(true);
-      setCodeOutput(`✓ Code structure verified (${codeLanguage.toUpperCase()}). Generating diagram.`);
-      handleGenerateDiagram(oopCode, activeProblem);
     }
   };
 
@@ -217,7 +199,7 @@ ${res.stderr || res.stdout || 'Syntax error detected. Fix your code and try agai
     );
 
     if (!diagramSvg && !isGeneratingDiagram) {
-      handleGenerateDiagram(oopCode, activeProblem!);
+      handleGenerateDiagram();
     }
     setIsDiagramModalOpen(true);
   };
@@ -686,7 +668,7 @@ Provide structured Markdown feedback with badges, code diffs, and score out of 1
             <div className="p-4 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Eye className="w-5 h-5 text-cyan-400" />
-                <span className="font-bold text-sm text-slate-100">Live UML Class & Sequence Architecture Diagram</span>
+                <span className="font-bold text-sm text-slate-100">UML Class Diagram</span>
               </div>
               <div className="flex items-center gap-2">
                 <button

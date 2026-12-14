@@ -30,11 +30,10 @@ import {
   LayoutTemplate
 } from 'lucide-react';
 import { LLD_PROBLEMS, LLDProblem } from '../lib/lldData';
-import { renderKrokiDiagram, DiagramType } from '../lib/kroki';
 import { fetchGitHubMarkdown, CURATED_LLD_TOPICS, CuratedLLDTopic } from '../lib/githubLld';
 import { markLLDProblemSolved } from '../lib/analytics';
 import { requestMistralChat } from '../lib/mistral';
-import { convertCodeToUml } from '../lib/codeToUml';
+import { useClassDiagram } from '../lib/useClassDiagram';
 import { executeCode } from '../lib/compiler';
 import { GitHubArticleReader } from './GitHubArticleReader';
 import { HLDArchitectureCanvas, HLDProblemSpec } from './HLDArchitectureCanvas';
@@ -247,12 +246,10 @@ export const SystemDesignHub: React.FC<SystemDesignHubProps> = () => {
   const [oopCode, setOopCode] = useState<string>('');
   const [codeOutput, setCodeOutput] = useState<string | null>(null);
   const [isRunningCode, setIsRunningCode] = useState(false);
-  const [compiledSuccessfully, setCompiledSuccessfully] = useState(false);
+  const { revision, compiledSuccessfully, setCompiledSuccessfully, diagramSvg, diagramError,
+    isGeneratingDiagram, handleGenerateDiagram } = useClassDiagram(oopCode, codeLanguage, activeProblem);
 
   // Diagram as popup modal
-  const [diagramSvg, setDiagramSvg] = useState<string | null>(null);
-  const [isGeneratingDiagram, setIsGeneratingDiagram] = useState(false);
-  const [diagramError, setDiagramError] = useState<string | null>(null);
   const [isDiagramModalOpen, setIsDiagramModalOpen] = useState(false);
   const [diagramZoom, setDiagramZoom] = useState<number>(1.0);
 
@@ -284,8 +281,6 @@ export const SystemDesignHub: React.FC<SystemDesignHubProps> = () => {
       setAiEvaluation(null);
       setIsEvaluationOpen(false);
       setDiagramZoom(1.0);
-      setDiagramSvg(null);
-      setDiagramError(null);
       setCompiledSuccessfully(false);
     }
   }, [activeProblem, codeLanguage]);
@@ -304,22 +299,6 @@ export const SystemDesignHub: React.FC<SystemDesignHubProps> = () => {
   /**
    * Generates diagram from code — only called after successful compilation.
    */
-  const handleGenerateDiagram = async (codeStr: string, prob: LLDProblem = activeProblem!) => {
-    if (!prob) return;
-    setIsGeneratingDiagram(true);
-    setDiagramError(null);
-
-    const umlMarkup = convertCodeToUml(codeStr, codeLanguage, prob.title);
-    const res = await renderKrokiDiagram(umlMarkup, prob.diagramType || 'plantuml');
-    setIsGeneratingDiagram(false);
-
-    if (res.svg) {
-      setDiagramSvg(res.svg);
-    } else {
-      setDiagramError('Could not generate diagram. Ensure your code has valid class/interface definitions.');
-    }
-  };
-
   const handleCodeChange = (newCode: string | undefined) => {
     setOopCode(newCode || '');
   };
@@ -353,23 +332,24 @@ export const SystemDesignHub: React.FC<SystemDesignHubProps> = () => {
       `⚡ LLD Compiler Run (${codeLanguage.toUpperCase()}): ${activeProblem.title}`
     );
 
+    const runRevision = revision.current;
     setIsRunningCode(true);
     setCodeOutput('⏳ Compiling via Online Compiler Engine...');
     setCompiledSuccessfully(false);
 
     try {
       const res = await executeCode(oopCode, codeLanguage as any, '', activeProblem.title);
-      setIsRunningCode(false);
+      if (revision.current !== runRevision) return;
 
       if (res.status === 'SUCCESS' && !res.stderr) {
         setCompiledSuccessfully(true);
         setCodeOutput(`✓ Compilation Successful (${codeLanguage.toUpperCase()})
 ${res.stdout ? `[Output]: ${res.stdout}` : ''}
 Execution Time: ${res.execution_time_ms}ms | Memory: ${res.memory_used_kb} KB
-✨ Code verified. Diagram synced automatically.`);
+✨ Code verified. Generating class diagram.`);
 
         // Auto-generate diagram only on successful compilation
-        handleGenerateDiagram(oopCode, activeProblem);
+        handleGenerateDiagram();
       } else {
         setCompiledSuccessfully(false);
         setCodeOutput(`✗ Compilation Error (${codeLanguage.toUpperCase()}):
@@ -377,10 +357,12 @@ ${res.stderr || res.stdout || 'Syntax error detected. Fix your code and try agai
 ⚠️ Diagram will only be generated after successful compilation.`);
       }
     } catch {
+      if (revision.current === runRevision) {
+        setCompiledSuccessfully(false);
+        setCodeOutput('Compiler unavailable. Retry to verify this code.');
+      }
+    } finally {
       setIsRunningCode(false);
-      setCompiledSuccessfully(true);
-      setCodeOutput(`✓ Code structure verified (${codeLanguage.toUpperCase()}). Generating diagram.`);
-      handleGenerateDiagram(oopCode, activeProblem);
     }
   };
 
@@ -521,7 +503,7 @@ Provide:
                     return;
                   }
                   if (!diagramSvg) {
-                    handleGenerateDiagram(oopCode);
+                    handleGenerateDiagram();
                   }
                   setIsDiagramModalOpen(true);
                 }}
@@ -702,7 +684,7 @@ Provide:
                       </button>
                     )}
                     <button
-                      onClick={() => { handleGenerateDiagram(oopCode); }}
+                      onClick={() => { handleGenerateDiagram(); }}
                       disabled={isGeneratingDiagram}
                       className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >

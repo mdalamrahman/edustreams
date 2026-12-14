@@ -614,3 +614,31 @@ test('Passkey sign-in verifies the server role and rejects a student account', a
   await expect(page.getByRole('heading', { name: 'Administrator sign in' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'AsperSDE SuperAdmin Control' })).toHaveCount(0);
 });
+test('architecture canvas switches models and filters the component library', async ({ page }) => {
+  await studentSession(page);
+  await page.goto('http://127.0.0.1:4173/hld');
+  await page.getByText('Architecture Canvas', { exact: true }).click();
+  await page.getByRole('button', { name: '3D', exact: true }).click();
+  const search = page.getByRole('searchbox', { name: 'Search components' });
+  await search.fill('NGINX');
+  const model = page.getByRole('button', { name: /NGINX Reverse Proxy/ }).locator('img');
+  await expect(model).toBeVisible({ timeout: 20000 });
+  await model.click();
+  const node = page.locator('[data-component="reverse_proxy"]').last();
+  await expect(node.locator('img')).toBeVisible();
+  const first = await model.getAttribute('src');
+  await page.getByRole('button', { name: 'Rotate 3D models' }).click();
+  await expect(model).not.toHaveAttribute('src', first!, { timeout: 15000 });
+  await search.fill('');
+  const download = page.waitForEvent('download');
+  await page.getByText('Export PNG', { exact: true }).click();
+  expect((await download).suggestedFilename()).toMatch(/\.png$/);
+  for (const term of ['Kafka', 'Load Balancer', 'CDN']) {
+    await search.fill(term);
+    await expect(page.getByRole('button', { name: new RegExp(term, 'i') }).filter({ has: page.locator('img') }).first()).toBeVisible();
+  }
+  await search.fill('');
+  await page.getByRole('button', { name: '2D', exact: true }).click();
+  await expect(node).toBeVisible();
+  await expect(node.locator('img')).toHaveCount(0);
+});
